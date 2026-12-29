@@ -78,3 +78,42 @@ class StatusOut(Schema):
     uncategorized: UncategorizedOut
     failed_imports: list[FailedImportOut]
     stuck_pending: int
+
+
+class HintOut(Schema):
+    id: int
+    name: str
+
+
+class ReviewItemOut(Schema):
+    id: int
+    date: date
+    title: str
+    account: str
+    amount: float
+    currency: str | None
+    hints: list[HintOut]
+    can_remember: bool
+    mixed: bool  # different categories were chosen for this place before
+    same_place: int  # other expenses of this place in the queue
+
+
+class ReviewOut(Schema):
+    total: int  # the whole queue, not only this page
+    has_more: bool
+    items: list[ReviewItemOut]
+
+
+class ReviewCategoryOut(Schema):
+    id: int
+    name: str
+    parent: str | None
+
+
+class ReviewChoiceIn(Schema):
+    category_id: int
+    remember: bool = False
+
+
+class ReviewChoiceOut(Schema):
+    updated: list[int]  # expenses that got the category

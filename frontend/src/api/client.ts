@@ -12,6 +12,15 @@ export const api = createClient<paths>({
   fetch: (request) => fetch(request),
 })
 
+// Django rejects writes without the token from the cookie that /api/me sets.
+api.use({
+  onRequest({ request }) {
+    const token = document.cookie.match(/(?:^|; )csrftoken=([^;]*)/)?.[1]
+    if (request.method !== 'GET' && token) request.headers.set('X-CSRFToken', token)
+    return request
+  },
+})
+
 // The session expired (or the user never logged in): go to the Django login page.
 api.use({
   onResponse({ response }) {
