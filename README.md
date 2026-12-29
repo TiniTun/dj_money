@@ -37,22 +37,28 @@
    ```
 5. The application will be available at http://localhost:8000
 
-## Deployment (GCP)
+## Deployment (Raspberry Pi)
 
-Production is one GCE VM running `docker-compose.gcp.yml`, with Postgres in Cloud SQL.
+Production runs on a Raspberry Pi (arm64) from `docker-compose.pi.yml`, Postgres included. Caddy listens on loopback only; Tailscale Serve adds HTTPS, so the app is reachable only inside the tailnet. In the commands below `pi` is the SSH host of the Pi and the app lives in `~/projects/dj_money`.
 
-- **Deploy:** push to `main`. GitHub Actions runs the tests, builds the image into Artifact Registry and rolls it out on the VM, migrations included (`.github/workflows/deploy.yml`).
-- **Rollback:** re-run the `deploy` job of an older successful run.
-- **One-off commands:** Actions → Manage → Run workflow, e.g. `backfill_exchange_rates --start 2021-01-01`.
-- **Config:** the production `.env` lives in Secret Manager and is applied on the next deploy:
+GitHub Actions (`.github/workflows/ci.yml`) runs the tests and checks that the image builds. It does not deploy.
+
+- **Deploy `main`:** copy the code, build on the Pi, migrate, restart:
   ```bash
-  gcloud secrets versions access latest --secret=dj-money-env --project=dj-money-d4ee > prod.env
-  # edit prod.env, then
-  gcloud secrets versions add dj-money-env --data-file=prod.env --project=dj-money-d4ee && rm prod.env
+  git fetch origin && git archive origin/main | ssh pi 'tar -x -C ~/projects/dj_money'
+  ssh pi 'cd ~/projects/dj_money && C="docker compose -f docker-compose.pi.yml" && $C build web && $C run --rm -T web python manage.py migrate --noinput && $C up -d && $C restart caddy'
   ```
-- **Shell on the VM:** `gcloud compute ssh dj-money-vm --zone=australia-southeast1-b --tunnel-through-iap`
+- **Rollback:** the same with an older commit instead of `origin/main`. Migrations are not reverted.
+- **One-off commands:** `docker compose -f docker-compose.pi.yml exec web python manage.py <command>` on the Pi.
+- **Config:** `.env` next to the compose file, never committed. The variables are those of `deploy/gcp/env.example`, with these differences: `DB_PASSWORD` is added, the host in `DATABASE_URL` is `db`, `CSRF_TRUSTED_ORIGINS` includes the port, and `DOMAIN`, `CLOUDSQL_INSTANCE` and `BACKUP_BUCKET` are not used. Run `up -d` after a change.
+- **Backups:** `deploy/pi/backup.sh` runs from cron every day and keeps the last 30 dumps in `~/backups/dj_money`. The restore command is in the script.
+- **HTTPS, once:** `sudo tailscale serve --bg --https=8444 http://127.0.0.1:8090`
 
-First-time setup: `deploy/gcp/create-resources.sh` and `provision.sh` create the VM, then `deploy/gcp/setup-cicd.sh` connects it to GitHub Actions.
+Bank statements are still stored in a GCS bucket, which the app reads through the S3-compatible API.
+
+### Previous setup (GCP)
+
+Until December 2026 production was a GCE VM with Cloud SQL. `docker-compose.gcp.yml` and `deploy/gcp/` are kept for reference; the workflows that deployed there were removed and are in the git history. `deploy/gcp/Caddyfile` is still in use: the Pi imports its routes.
 
 ## Project Structure
 - `money/` — main Django app (models, views, parsers, tasks)

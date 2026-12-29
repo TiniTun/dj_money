@@ -1,0 +1,71 @@
+# Push or pull request to main -> tests -> check that the production image builds.
+# Nothing is pushed or deployed: production runs on a Raspberry Pi and is updated by hand (see README).
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# A newer commit cancels the stale check
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: dj_money
+          POSTGRES_PASSWORD: dj_money
+          POSTGRES_DB: dj_money
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      # settings.py requires these; tests mock every external service, so dummies are enough
+      SECRET_KEY: ci
+      DEBUG: 'False'
+      ALLOWED_HOSTS: localhost
+      DATABASE_URL: postgres://dj_money:dj_money@localhost:5432/dj_money
+      CELERY_BROKER_URL: redis://localhost:6379/0
+      DOWNLOAD_API_TOKEN: ci
+      YANDEX_ENDPOINT: https://storage.example.com
+      YANDEX_BUCKET: ci
+      YANDEX_ACCESS_KEY: ci
+      YANDEX_SECRET_KEY: ci
+      YANDEX_GPT_SECRET_KEY: ci
+      YANDEX_ID_FOLDER: ci
+      OPENAI_API_KEY: ci
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Check for model changes without a migration
+        run: python manage.py makemigrations --check --dry-run
+      - run: python manage.py test
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile.prod
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
