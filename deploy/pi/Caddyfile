@@ -1,0 +1,9 @@
+# Same routes as on GCP. Tailscale Serve reaches Caddy through the Docker bridge, so its
+# X-Forwarded-Proto has to be trusted for Django to know the request came over HTTPS.
+{
+	servers {
+		trusted_proxies static private_ranges
+	}
+}
+
+import /etc/caddy/app.Caddyfile

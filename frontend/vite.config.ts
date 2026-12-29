@@ -24,5 +24,7 @@ export default defineConfig({
   test: {
     environment: 'jsdom',
     setupFiles: './src/test/setup.ts',
+    // Must stay above asyncUtilTimeout in setup.ts, or its error message is lost
+    testTimeout: 20_000,
   },
 })
