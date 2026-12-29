@@ -1,4 +1,4 @@
-import { useQuery } from '@tanstack/react-query'
+import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
 import { api } from './client'
 
 // openapi-fetch does not throw on HTTP errors: it returns `data` only for 2xx
@@ -69,4 +69,40 @@ export function useStatus() {
       return data
     },
   })
+}
+
+export function useReview() {
+  return useInfiniteQuery({
+    queryKey: ['review'],
+    // A reload would drop the cards whose choice has not been sent yet.
+    staleTime: Infinity,
+    initialPageParam: undefined as number | undefined,
+    queryFn: async ({ pageParam }) => {
+      const { data, response } = await api.GET('/api/review', { params: { query: { after: pageParam } } })
+      if (!data) throw new Error(`GET /api/review failed: ${response.status}`)
+      return data
+    },
+    getNextPageParam: (page) => (page.has_more ? page.items.at(-1)?.id : undefined),
+  })
+}
+
+export function useReviewCategories() {
+  return useQuery({
+    queryKey: ['review-categories'],
+    queryFn: async () => {
+      const { data, response } = await api.GET('/api/review/categories')
+      if (!data) throw new Error(`GET /api/review/categories failed: ${response.status}`)
+      return data
+    },
+  })
+}
+
+// Returns the expenses that got the category: with `remember` also others from the same place.
+export async function chooseCategory(id: number, categoryId: number, remember: boolean): Promise<number[]> {
+  const { data, response } = await api.POST('/api/review/{transaction_id}', {
+    params: { path: { transaction_id: id } },
+    body: { category_id: categoryId, remember },
+  })
+  if (!data) throw new Error(`POST /api/review/${id} failed: ${response.status}`)
+  return data.updated
 }

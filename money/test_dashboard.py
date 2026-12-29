@@ -9,7 +9,6 @@ from .dashboard.periods import Period, dashboard_today, month_to_date, previous_
 from .dashboard.spending import Total, recent, spending_transactions, total_for, totals_by_category
 from .dashboard.status import (
     RatesStatus, account_freshness, failed_imports, freshness_level, rates_status, stuck_pending_count,
-    uncategorized_count,
 )
 from .models import BankExportFiles, BankSource, ExchangeRate, ExpenseCategory
 from .testing import create_account, create_category, create_currency, create_transaction, create_user
@@ -210,17 +209,6 @@ class StatusTests(TestCase):
         self.assertEqual(rates_status(self.today), RatesStatus(rate.date, 'ok'))
         ExchangeRate.objects.filter(pk=rate.pk).update(date=self.today - timedelta(days=8))
         self.assertEqual(rates_status(self.today), RatesStatus(self.today - timedelta(days=8), 'bad'))
-
-    def test_uncategorized_count_is_limited_to_month_and_spending(self):
-        account = create_account(self.user, self.aud)
-        food = create_category(self.user, 'Еда')
-        month = Period(date(2026, 10, 1), self.today)
-        create_transaction(account, 10, date(2026, 10, 3))
-        create_transaction(account, 10, self.today)
-        create_transaction(account, 10, date(2026, 9, 30))
-        create_transaction(account, 10, date(2026, 10, 4), category=food)
-        create_transaction(account, 10, date(2026, 10, 5), transaction_type='income')
-        self.assertEqual(uncategorized_count(spending_transactions(self.user, CategoryTree(self.user)), month), 2)
 
     def test_only_latest_failed_import_per_source_is_reported(self):
         bcc = self.create_source('BCC', 'bcc')

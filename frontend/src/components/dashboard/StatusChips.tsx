@@ -9,15 +9,21 @@ type Level = 'ok' | 'warn' | 'bad'
 type ChipProps = {
   level: Level
   children: string
+  href?: string
 }
 
-function Chip({ level, children }: ChipProps) {
-  return (
-    <Badge variant="outline" className="h-6 gap-1.5 px-2.5 text-xs font-normal">
+function Chip({ level, children, href }: ChipProps) {
+  const content = (
+    <>
       <span aria-hidden="true" className={levelClass(level)}>
         ●
       </span>
       {children}
+    </>
+  )
+  return (
+    <Badge variant="outline" className="h-6 gap-1.5 px-2.5 text-xs font-normal" asChild={href !== undefined}>
+      {href === undefined ? content : <a href={href}>{content}</a>}
     </Badge>
   )
 }
@@ -55,7 +61,9 @@ export function StatusChips() {
         {status.rates.last_date ? `Курсы · ${shortDate(status.rates.last_date)}` : 'Курсы · нет данных'}
       </Chip>
       {status.uncategorized.count > 0 && (
-        <Chip level={status.uncategorized.level}>{`Без категории · ${status.uncategorized.count}`}</Chip>
+        <Chip level={status.uncategorized.level} href="/review">
+          {`Без категории · ${status.uncategorized.count}`}
+        </Chip>
       )}
       {status.failed_imports.map((failed) => (
         <Chip key={failed.source} level="bad">

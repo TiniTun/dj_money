@@ -89,6 +89,60 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/review": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Review
+         * @description The queue, newest first; `after` is the last expense of the previous page, categorized or not.
+         */
+        get: operations["money_api_review"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/review/categories": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Review Categories */
+        get: operations["money_api_review_categories"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/review/{transaction_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Review Choice */
+        post: operations["money_api_review_choice"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -235,6 +289,72 @@ export interface components {
              */
             level: "ok" | "warn" | "bad";
         };
+        /** HintOut */
+        HintOut: {
+            /** Id */
+            id: number;
+            /** Name */
+            name: string;
+        };
+        /** ReviewItemOut */
+        ReviewItemOut: {
+            /** Id */
+            id: number;
+            /**
+             * Date
+             * Format: date
+             */
+            date: string;
+            /** Title */
+            title: string;
+            /** Account */
+            account: string;
+            /** Amount */
+            amount: number;
+            /** Currency */
+            currency: string | null;
+            /** Hints */
+            hints: components["schemas"]["HintOut"][];
+            /** Can Remember */
+            can_remember: boolean;
+            /** Mixed */
+            mixed: boolean;
+            /** Same Place */
+            same_place: number;
+        };
+        /** ReviewOut */
+        ReviewOut: {
+            /** Total */
+            total: number;
+            /** Has More */
+            has_more: boolean;
+            /** Items */
+            items: components["schemas"]["ReviewItemOut"][];
+        };
+        /** ReviewCategoryOut */
+        ReviewCategoryOut: {
+            /** Id */
+            id: number;
+            /** Name */
+            name: string;
+            /** Parent */
+            parent: string | null;
+        };
+        /** ReviewChoiceOut */
+        ReviewChoiceOut: {
+            /** Updated */
+            updated: number[];
+        };
+        /** ReviewChoiceIn */
+        ReviewChoiceIn: {
+            /** Category Id */
+            category_id: number;
+            /**
+             * Remember
+             * @default false
+             */
+            remember: boolean;
+        };
     };
     responses: never;
     parameters: never;
@@ -347,6 +467,74 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["StatusOut"];
+                };
+            };
+        };
+    };
+    money_api_review: {
+        parameters: {
+            query?: {
+                after?: number | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReviewOut"];
+                };
+            };
+        };
+    };
+    money_api_review_categories: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReviewCategoryOut"][];
+                };
+            };
+        };
+    };
+    money_api_review_choice: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                transaction_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReviewChoiceIn"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReviewChoiceOut"];
                 };
             };
         };

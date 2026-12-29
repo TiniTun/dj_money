@@ -9,6 +9,19 @@ export function formatMoney(amount: number, currency: string, fractionDigits: 0 
   }).format(amount)
 }
 
+// The same with cents, for transactions, which may have no currency.
+export function formatAmount(amount: number, currency: string | null): string {
+  if (currency !== null) return formatMoney(amount, currency, 2)
+  return new Intl.NumberFormat('ru-RU', { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(amount)
+}
+
+// "2026-10-21" -> "21 окт. 2026 г."
+export function formatDate(isoDate: string): string {
+  return new Intl.DateTimeFormat('ru-RU', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' }).format(
+    new Date(isoDate),
+  )
+}
+
 // How much `current` differs from `previous`, in whole percent.
 // null when there is nothing to compare with.
 export function changePercent(current: number, previous: number): number | null {

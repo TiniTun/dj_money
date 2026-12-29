@@ -30,3 +30,15 @@ it('does not redirect on a successful response', async () => {
   expect(data).toEqual(body)
   expect(redirectToLogin).not.toHaveBeenCalled()
 })
+
+it('sends the CSRF token with writes only', async () => {
+  document.cookie = 'csrftoken=token123'
+  const fetchMock = vi.fn(async (_request: Request) => new Response('{}', { status: 200 }))
+  vi.stubGlobal('fetch', fetchMock)
+  await api.POST('/api/review/{transaction_id}', {
+    params: { path: { transaction_id: 1 } },
+    body: { category_id: 2, remember: false },
+  })
+  await api.GET('/api/me')
+  expect(fetchMock.mock.calls.map(([request]) => request.headers.get('X-CSRFToken'))).toEqual(['token123', null])
+})

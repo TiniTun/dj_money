@@ -3,11 +3,9 @@ from datetime import date, datetime, timedelta
 from typing import Literal
 
 from django.contrib.auth.models import User
-from django.db.models import Max, QuerySet
+from django.db.models import Max
 
-from money.models import STALE_RATE_AFTER, BankExportFiles, BankSource, ExchangeRate, Transaction
-
-from .periods import Period
+from money.models import STALE_RATE_AFTER, BankExportFiles, BankSource, ExchangeRate
 
 FRESH_DAYS = 3
 STALE_DAYS = 10
@@ -64,10 +62,6 @@ def rates_status(today: date) -> RatesStatus:
     if last is None or today - last > STALE_RATE_AFTER:
         return RatesStatus(last, 'bad')
     return RatesStatus(last, 'ok')
-
-
-def uncategorized_count(transactions: QuerySet[Transaction], month: Period) -> int:
-    return transactions.filter(category__isnull=True, date__range=(month.start, month.end)).count()
 
 
 def failed_imports(user: User) -> list[FailedImport]:

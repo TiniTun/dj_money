@@ -134,6 +134,7 @@ it('renders all blocks', async () => {
   expect((await screen.findAllByText('Сегодня')).length).toBeGreaterThan(0)
   expect(await screen.findByText(/CommBank AUD/)).toBeInTheDocument()
   expect(await screen.findByText('Без категории')).toBeInTheDocument()
+  expect(screen.getByRole('link', { name: /Без категории · 14/ })).toHaveAttribute('href', '/review')
   expect(await screen.findByText('Woolworths')).toBeInTheDocument()
   // Month card: title, amount without cents, comparison with the previous month.
   expect(await screen.findByText('Октябрь')).toBeInTheDocument()

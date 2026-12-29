@@ -2,6 +2,10 @@ from typing import Literal
 
 from django.conf import settings
 from django.contrib.admin.views.decorators import staff_member_required
+from django.db.models import Count, Q
+from django.db.models.functions import Lower
+from django.middleware.csrf import get_token
+from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from ninja import NinjaAPI
 from ninja.errors import HttpError
@@ -14,11 +18,13 @@ from money.dashboard.periods import (
 )
 from money.dashboard.spending import recent, spending_transactions, spent, total_for, totals_by_category
 from money.dashboard.status import (
-    account_freshness, failed_imports, rates_status, stuck_pending_count, uncategorized_count,
+    account_freshness, failed_imports, rates_status, stuck_pending_count,
 )
+from money.models import ExpenseCategory
+from money.review import PAGE_SIZE, PlaceHistory, can_remember, choose, expenses, queue
 from money.schemas import (
     AccountStatusOut, CategoriesOut, CategoryOut, FailedImportOut, MeOut, RatesOut, RecentOut,
-    RecentTransactionOut, StatusOut, SummaryOut, UncategorizedOut,
+    RecentTransactionOut, ReviewCategoryOut, ReviewChoiceIn, ReviewChoiceOut, ReviewItemOut, ReviewOut, StatusOut, SummaryOut, UncategorizedOut,
 )
 
 api = NinjaAPI(title='dj_money', auth=django_auth, docs_decorator=staff_member_required, urls_namespace='api')
@@ -44,6 +50,7 @@ def user_context(request):
 
 @api.get('/me', response=MeOut)
 def me(request):
+    get_token(request)  # sets the CSRF cookie that the frontend needs for POST requests
     currencies = available_currencies()
     default = settings.DASHBOARD_DEFAULT_CURRENCY
     return {
@@ -109,9 +116,8 @@ def recent_transactions(request, currency: str = settings.DASHBOARD_DEFAULT_CURR
 @api.get('/dashboard/status', response=StatusOut)
 def status(request):
     today = dashboard_today()
-    transactions = spending_transactions(request.user, CategoryTree(request.user))
     rates = rates_status(today)
-    uncategorized = uncategorized_count(transactions, month_to_date(today))
+    uncategorized = queue(request.user).count()
     return {
         'accounts': [AccountStatusOut(**vars(account)) for account in account_freshness(request.user, today)],
         'rates': RatesOut(last_date=rates.last_date, level=rates.level),
@@ -119,3 +125,55 @@ def status(request):
         'failed_imports': [FailedImportOut(**vars(item)) for item in failed_imports(request.user)],
         'stuck_pending': stuck_pending_count(request.user, timezone.now()),
     }
+
+
+@api.get('/review', response=ReviewOut)
+def review(request, after: int | None = None):
+    """The queue, newest first; `after` is the last expense of the previous page, categorized or not."""
+    pending = queue(request.user)
+    page = pending.select_related('account', 'currency')
+    if after is not None:
+        last = get_object_or_404(expenses(request.user), pk=after)
+        page = page.filter(Q(date__lt=last.date) | Q(date=last.date, id__lt=last.id))
+    same_place = dict(
+        pending.order_by().annotate(key=Lower('place')).values_list('key').annotate(count=Count('id'))
+    )
+    history = PlaceHistory(request.user)
+    items = list(page[:PAGE_SIZE + 1])
+    return {
+        'total': pending.count(),
+        'has_more': len(items) > PAGE_SIZE,
+        'items': [ReviewItemOut(
+            id=tx.id,
+            date=tx.date,
+            title=tx.place or tx.comment,
+            account=tx.account.name,
+            amount=money(abs(tx.amount)),
+            currency=tx.currency.code if tx.currency else None,
+            hints=[{'id': category.id, 'name': category.name} for category in history.hints(tx)],
+            can_remember=can_remember(tx),
+            mixed=history.is_mixed(tx.place),
+            # Postgres and Python lower some letters differently, so the place may be missing
+            same_place=same_place.get(tx.place.lower(), 1) - 1 if tx.place else 0,
+        ) for tx in items[:PAGE_SIZE]],
+    }
+
+
+@api.get('/review/categories', response=list[ReviewCategoryOut])
+def review_categories(request):
+    categories = ExpenseCategory.objects.filter(user=request.user, for_categorized=True)
+    return [
+        ReviewCategoryOut(id=c.id, name=c.name, parent=c.parent_category.name if c.parent_category else None)
+        for c in categories.select_related('parent_category').order_by('name', 'id')
+    ]
+
+
+@api.post('/review/{transaction_id}', response=ReviewChoiceOut)
+def review_choice(request, transaction_id: int, choice: ReviewChoiceIn):
+    tx = get_object_or_404(expenses(request.user), pk=transaction_id)
+    category = ExpenseCategory.objects.filter(user=request.user, pk=choice.category_id).first()
+    if category is None:
+        raise HttpError(400, 'Неизвестная категория')
+    if choice.remember and not can_remember(tx):
+        raise HttpError(400, 'Для этого расхода нельзя создать правило')
+    return {'updated': choose(request.user, tx, category, choice.remember)}
