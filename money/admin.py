@@ -17,6 +17,7 @@ from .models import GptLog
 from .models import PlaceCategoryMapping
 from .models import BankSource
 from .models import TransactionCategoryLog
+from .models import CategorySuggestion
 
 admin.site.register(Currency)
 admin.site.register(BankCard)
@@ -63,10 +64,10 @@ class PlaceCategoryMappingAdminForm(HierarchicalCategoryFormMixin):
 
 @admin.register(PlaceCategoryMapping)
 class PlaceCategoryMappingAdmin(admin.ModelAdmin):
-    list_display = ('place_keyword', 'category', 'match_type', 'user')
-    list_filter = ('user', 'match_type', 'category')
+    list_display = ('place_keyword', 'category', 'match_type', 'ask_claude', 'user')
+    list_filter = ('user', 'match_type', 'ask_claude', 'category')
     search_fields = ('place_keyword', 'category__name')
-    list_editable = ('category', 'match_type')
+    list_editable = ('category', 'match_type', 'ask_claude')
     form = PlaceCategoryMappingAdminForm
 
 @admin.register(GptLog)
@@ -87,6 +88,14 @@ class TransactionCategoryLogAdmin(admin.ModelAdmin):
         if obj.transaction:
             return obj.transaction.id
         return None
+
+@admin.register(CategorySuggestion)
+class CategorySuggestionAdmin(admin.ModelAdmin):
+    list_display = ('created_at', 'transaction__place', 'category', 'confidence', 'status', 'resolved_at', 'model_name')
+    list_filter = ('status', 'confidence', 'model_name')
+    search_fields = ('transaction__place',)
+    raw_id_fields = ('transaction', 'gpt_log')
+    list_select_related = ('transaction', 'category')
 
 @admin.register(BankSource)
 class BankSourceAdmin(admin.ModelAdmin):

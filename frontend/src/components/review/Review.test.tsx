@@ -22,24 +22,39 @@ function item(id: number, fields: Partial<Item> = {}): Item {
     can_remember: true,
     mixed: false,
     same_place: 0,
+    category: null,
     ...fields,
   }
 }
 
 type Fixtures = {
   pages?: Item[][]
+  applied?: Item[][]
   total?: number
+  confirmWorks?: boolean
   // The answer to a choice: ids that got the category, or null for a server error
   updated?: (id: number, choice: Choice) => number[] | null
 }
 
-function mockApi({ pages = [[item(1)]], total, updated = (id) => [id] }: Fixtures = {}) {
+function mockApi({
+  pages = [[item(1)]],
+  applied = [[]],
+  total,
+  confirmWorks = true,
+  updated = (id) => [id],
+}: Fixtures = {}) {
   const choices: { id: number; choice: Choice; csrf: string | null }[] = []
+  const confirmed: number[][] = []
   const reads: string[] = []
   vi.stubGlobal('fetch', async (request: Request) => {
     const url = new URL(request.url)
     const json = (body: unknown, status = 200) =>
       new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
+    if (url.pathname === '/api/review/confirm') {
+      const { ids } = (await request.json()) as { ids: number[] }
+      confirmed.push(ids)
+      return confirmWorks ? json({ updated: ids }) : json({}, 500)
+    }
     if (request.method === 'POST') {
       const id = Number(url.pathname.split('/').pop())
       const choice = (await request.json()) as Choice
@@ -58,15 +73,17 @@ function mockApi({ pages = [[item(1)]], total, updated = (id) => [id] }: Fixture
           { id: 3, name: 'Спорт', parent: null },
         ])
       case '/api/review': {
+        const shown = url.searchParams.get('tab') === 'applied' ? applied : pages
         const after = Number(url.searchParams.get('after'))
-        const index = after ? pages.findIndex((page) => page.at(-1)?.id === after) + 1 : 0
-        return json({ total: total ?? pages.flat().length, has_more: index < pages.length - 1, items: pages[index] })
+        const index = after ? shown.findIndex((page) => page.at(-1)?.id === after) + 1 : 0
+        const totals = { pending: total ?? pages.flat().length, applied: applied.flat().length }
+        return json({ totals, has_more: index < shown.length - 1, items: shown[index] })
       }
       default:
         return json({}, 404)
     }
   })
-  return { choices, reads }
+  return { choices, confirmed, reads }
 }
 
 function renderReview() {
@@ -88,6 +105,8 @@ async function open(fixtures?: Fixtures) {
   return api
 }
 
+const openTab = (name: RegExp) => fireEvent.click(screen.getByRole('radio', { name }))
+const tab = (name: string) => screen.getByRole('radio', { name })
 const card = (title: string) => within(screen.getByRole('listitem', { name: title }))
 const press = (title: string, button: string | RegExp) =>
   fireEvent.click(card(title).getByRole('button', { name: button }))
@@ -105,7 +124,7 @@ afterEach(() => {
 
 it('shows the expense and the size of the queue', async () => {
   await open({ total: 7 })
-  expect(screen.getByText('В очереди: 7')).toBeInTheDocument()
+  expect(tab('Разобрать · 7')).toBeInTheDocument()
   expect(card('Place 1').getByText(/38,00/)).toBeInTheDocument()
   expect(card('Place 1').getByText(/21 окт\. 2026.*Card/)).toBeInTheDocument()
 })
@@ -120,7 +139,7 @@ it('sends the choice after five seconds and removes the card', async () => {
   expect(choices).toEqual([{ id: 1, choice: { category_id: 1, remember: false }, csrf: 'token123' }])
   expect(screen.queryByText('Place 1')).not.toBeInTheDocument()
   expect(screen.getByText('Place 2')).toBeInTheDocument()
-  expect(screen.getByText('В очереди: 1')).toBeInTheDocument()
+  expect(tab('Разобрать · 1')).toBeInTheDocument()
 })
 
 it('can be undone within five seconds', async () => {
@@ -184,7 +203,7 @@ it('"always" removes the other expenses of the place, also from the counter', as
   expect(choices[0].choice).toEqual({ category_id: 1, remember: true })
   expect(screen.queryByText('SHOP')).not.toBeInTheDocument()
   expect(screen.getByText('Place 3')).toBeInTheDocument()
-  expect(screen.getByText('В очереди: 2')).toBeInTheDocument()
+  expect(tab('Разобрать · 2')).toBeInTheDocument()
 })
 
 it('keeps a different choice made for the same place while "always" was being saved', async () => {
@@ -232,7 +251,7 @@ it('loads the next page after the last shown card', async () => {
   await wait(5100)
   fireEvent.click(screen.getByRole('button', { name: 'Показать ещё' }))
   await wait(50)
-  expect(reads).toContain('/api/review?after=2')
+  expect(reads).toContain('/api/review?tab=pending&after=2')
   expect(screen.getByText('Place 1')).toBeInTheDocument()
   expect(screen.getByText('Place 3')).toBeInTheDocument()
   expect(screen.queryByRole('button', { name: 'Показать ещё' })).not.toBeInTheDocument()
@@ -245,7 +264,7 @@ it('does not reload the queue when the window gets focus, so that a choice is no
     window.dispatchEvent(new Event('visibilitychange'))
   })
   await wait(50)
-  expect(reads.filter((url) => url === '/api/review')).toHaveLength(1)
+  expect(reads.filter((url) => url === '/api/review?tab=pending')).toHaveLength(1)
 })
 
 it('says that the queue is empty', async () => {
@@ -258,4 +277,71 @@ it('says that the queue could not be loaded', async () => {
   renderReview()
   await wait(50)
   expect(screen.getByRole('alert')).toHaveTextContent('Не удалось загрузить очередь')
+})
+
+const checked = (id: number, fields: Partial<Item> = {}) => item(id, { category: CAFE, hints: [], ...fields })
+
+it('sends "correct" as a choice of the same category', async () => {
+  const { choices } = await open({ applied: [[checked(5), checked(6)]] })
+  openTab(/Проверить за Claude · 2/)
+  expect(card('Place 5').getByText('Кафе')).toBeInTheDocument()
+  press('Place 5', 'Верно')
+  await wait(5100)
+  expect(choices.map(({ id, choice }) => [id, choice.category_id])).toEqual([[5, 1]])
+  expect(screen.queryByText('Place 5')).not.toBeInTheDocument()
+  expect(tab('Проверить за Claude · 1')).toBeInTheDocument()
+  expect(tab('Разобрать · 1')).toBeInTheDocument()
+})
+
+it('confirms the shown cards at once, except one with a different choice', async () => {
+  const { choices, confirmed } = await open({ applied: [[checked(5), checked(6), checked(7)], [checked(8)]] })
+  openTab(/Проверить/)
+  press('Place 6', 'Другая…')
+  await wait(50)
+  press('Place 6', 'Спорт')
+  fireEvent.click(screen.getByRole('button', { name: 'Всё верно (2)' }))
+  await wait(50)
+  expect(confirmed).toEqual([[5, 7]])
+  expect(screen.queryByText('Place 5')).not.toBeInTheDocument()
+  expect(card('Place 6').getByText('Спорт')).toBeInTheDocument()
+  await wait(5100)
+  expect(choices.map(({ id, choice }) => [id, choice.category_id])).toEqual([[6, 3]])
+  expect(tab('Проверить за Claude · 1')).toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button', { name: 'Показать ещё' }))
+  await wait(50)
+  fireEvent.click(screen.getByRole('button', { name: 'Всё верно (1)' }))
+  await wait(50)
+  expect(screen.getByText('Всё проверено')).toBeVisible()
+})
+
+it('keeps the cards when confirming fails', async () => {
+  await open({ applied: [[checked(5)]], confirmWorks: false })
+  openTab(/Проверить/)
+  fireEvent.click(screen.getByRole('button', { name: 'Всё верно (1)' }))
+  await wait(50)
+  expect(screen.getByRole('alert')).toHaveTextContent('Не удалось сохранить')
+  expect(card('Place 5').getByRole('button', { name: 'Верно' })).toBeInTheDocument()
+})
+
+it('sends a choice even when the other tab was opened before that', async () => {
+  const { choices } = await open({ applied: [[checked(5)]] })
+  press('Place 1', 'Кафе')
+  openTab(/Проверить/)
+  await wait(5100)
+  expect(choices.map(({ id }) => id)).toEqual([1])
+  expect(tab('Разобрать · 0')).toBeInTheDocument()
+})
+
+it('"always" in the Claude tab also removes the same place from the queue', async () => {
+  await open({
+    pages: [[item(1, { title: 'Shop' }), item(2)]],
+    applied: [[checked(5, { title: 'Shop 5' })]],
+    updated: () => [5, 1],
+  })
+  openTab(/Проверить/)
+  fireEvent.click(card('Shop 5').getByRole('checkbox'))
+  press('Shop 5', 'Верно')
+  await wait(5100)
+  expect(tab('Разобрать · 1')).toBeInTheDocument()
+  expect(tab('Проверить за Claude · 0')).toBeInTheDocument()
 })

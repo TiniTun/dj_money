@@ -180,6 +180,20 @@
         "parameters": [
           {
             "in": "query",
+            "name": "tab",
+            "schema": {
+              "default": "pending",
+              "enum": [
+                "pending",
+                "applied"
+              ],
+              "title": "Tab",
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "in": "query",
             "name": "after",
             "schema": {
               "anyOf": [
@@ -207,7 +221,7 @@
             }
           }
         },
-        "description": "The queue, newest first; `after` is the last expense of the previous page, categorized or not.",
+        "description": "One tab, newest first; `after` is the last expense of the previous page, still in the tab or not.",
         "security": [
           {
             "SessionAuth": []
@@ -235,6 +249,40 @@
               }
             }
           }
+        },
+        "security": [
+          {
+            "SessionAuth": []
+          }
+        ]
+      }
+    },
+    "/api/review/confirm": {
+      "post": {
+        "operationId": "money_api_review_confirm",
+        "summary": "Review Confirm",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReviewChoiceOut"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReviewConfirmIn"
+              }
+            }
+          },
+          "required": true
         },
         "security": [
           {
@@ -728,6 +776,16 @@
           "same_place": {
             "title": "Same Place",
             "type": "integer"
+          },
+          "category": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/HintOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -740,16 +798,16 @@
           "hints",
           "can_remember",
           "mixed",
-          "same_place"
+          "same_place",
+          "category"
         ],
         "title": "ReviewItemOut",
         "type": "object"
       },
       "ReviewOut": {
         "properties": {
-          "total": {
-            "title": "Total",
-            "type": "integer"
+          "totals": {
+            "$ref": "#/components/schemas/ReviewTotalsOut"
           },
           "has_more": {
             "title": "Has More",
@@ -764,11 +822,29 @@
           }
         },
         "required": [
-          "total",
+          "totals",
           "has_more",
           "items"
         ],
         "title": "ReviewOut",
+        "type": "object"
+      },
+      "ReviewTotalsOut": {
+        "properties": {
+          "pending": {
+            "title": "Pending",
+            "type": "integer"
+          },
+          "applied": {
+            "title": "Applied",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "pending",
+          "applied"
+        ],
+        "title": "ReviewTotalsOut",
         "type": "object"
       },
       "ReviewCategoryOut": {
@@ -815,6 +891,22 @@
           "updated"
         ],
         "title": "ReviewChoiceOut",
+        "type": "object"
+      },
+      "ReviewConfirmIn": {
+        "properties": {
+          "ids": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Ids",
+            "type": "array"
+          }
+        },
+        "required": [
+          "ids"
+        ],
+        "title": "ReviewConfirmIn",
         "type": "object"
       },
       "ReviewChoiceIn": {

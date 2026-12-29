@@ -21,10 +21,11 @@ from money.dashboard.status import (
     account_freshness, failed_imports, rates_status, stuck_pending_count,
 )
 from money.models import ExpenseCategory
-from money.review import PAGE_SIZE, PlaceHistory, can_remember, choose, expenses, queue
+from money.review import PAGE_SIZE, PlaceHistory, awaiting_check, can_remember, choose, confirm, expenses, queue
 from money.schemas import (
     AccountStatusOut, CategoriesOut, CategoryOut, FailedImportOut, MeOut, RatesOut, RecentOut,
-    RecentTransactionOut, ReviewCategoryOut, ReviewChoiceIn, ReviewChoiceOut, ReviewItemOut, ReviewOut, StatusOut, SummaryOut, UncategorizedOut,
+    RecentTransactionOut, ReviewCategoryOut, ReviewChoiceIn, ReviewChoiceOut, ReviewConfirmIn, ReviewItemOut,
+    ReviewOut, StatusOut, SummaryOut, UncategorizedOut,
 )
 
 api = NinjaAPI(title='dj_money', auth=django_auth, docs_decorator=staff_member_required, urls_namespace='api')
@@ -128,10 +129,10 @@ def status(request):
 
 
 @api.get('/review', response=ReviewOut)
-def review(request, after: int | None = None):
-    """The queue, newest first; `after` is the last expense of the previous page, categorized or not."""
-    pending = queue(request.user)
-    page = pending.select_related('account', 'currency')
+def review(request, tab: Literal['pending', 'applied'] = 'pending', after: int | None = None):
+    """One tab, newest first; `after` is the last expense of the previous page, still in the tab or not."""
+    pending, applied = queue(request.user), awaiting_check(request.user)
+    page = (applied if tab == 'applied' else pending).select_related('account', 'currency', 'category', 'suggestion')
     if after is not None:
         last = get_object_or_404(expenses(request.user), pk=after)
         page = page.filter(Q(date__lt=last.date) | Q(date=last.date, id__lt=last.id))
@@ -141,7 +142,7 @@ def review(request, after: int | None = None):
     history = PlaceHistory(request.user)
     items = list(page[:PAGE_SIZE + 1])
     return {
-        'total': pending.count(),
+        'totals': {'pending': pending.count(), 'applied': applied.count()},
         'has_more': len(items) > PAGE_SIZE,
         'items': [ReviewItemOut(
             id=tx.id,
@@ -154,7 +155,8 @@ def review(request, after: int | None = None):
             can_remember=can_remember(tx),
             mixed=history.is_mixed(tx.place),
             # Postgres and Python lower some letters differently, so the place may be missing
-            same_place=same_place.get(tx.place.lower(), 1) - 1 if tx.place else 0,
+            same_place=same_place.get(tx.place.lower(), 1) - 1 if tx.place and tab == 'pending' else 0,
+            category={'id': tx.category.id, 'name': tx.category.name} if tx.category else None,
         ) for tx in items[:PAGE_SIZE]],
     }
 
@@ -166,6 +168,11 @@ def review_categories(request):
         ReviewCategoryOut(id=c.id, name=c.name, parent=c.parent_category.name if c.parent_category else None)
         for c in categories.select_related('parent_category').order_by('name', 'id')
     ]
+
+
+@api.post('/review/confirm', response=ReviewChoiceOut)
+def review_confirm(request, body: ReviewConfirmIn):
+    return {'updated': confirm(request.user, body.ids)}
 
 
 @api.post('/review/{transaction_id}', response=ReviewChoiceOut)

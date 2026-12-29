@@ -1,4 +1,7 @@
 # finance/tasks.py
+import logging
+
+import anthropic
 import requests
 import tempfile
 import os
@@ -7,10 +10,10 @@ from django.conf import settings
 from django.utils import timezone
 from django.db import transaction as db_transaction, IntegrityError
 from django.db.models.functions import Length
-from openai import OpenAI
 
 from datetime import date, datetime, timedelta
-from .models import Transaction, BankExportFiles, Account, User, Currency, ExpenseCategory, GptLog, PlaceCategoryMapping, BankSource, TransactionCategoryLog, ExchangeRate
+from .models import Transaction, BankExportFiles, Account, User, Currency, GptLog, PlaceCategoryMapping, BankSource
+from .categorization import UnusableAnswer, ask, build_request, save_answers, waiting
 from .parsers.bcc_parser import BccStatementParser
 from .parsers.ff_parser import FFStatementParser
 from .parsers.commbank_parser import CommbankStatementParser
@@ -18,16 +21,13 @@ from .utils.s3_utils import get_s3_client
 from .utils.exchange_rates import sync_exchange_rates
 from .utils.frankfurter_api import is_transient_error
 
-from yandex_cloud_ml_sdk import YCloudML
-
 PARSER_MAP = {
     'BccStatementParser': BccStatementParser,
     'FFStatementParser': FFStatementParser,
     'CommbankStatementParser': CommbankStatementParser,
 }
 
-oai_client = OpenAI(api_key = settings.OPENAI_API_KEY)
-ya_sdk = YCloudML(folder_id=settings.YANDEX_ID_FOLDER, auth=settings.YANDEX_GPT_SECRET_KEY)
+logger = logging.getLogger(__name__)
 
 @shared_task(bind=True, max_retries=3, default_retry_delay=60) # bind=True для доступа к self (для retry)
 def upload_files(self, user_id, filename, bucket_name, signed_url=None, file_path=None, source_code='bcc'):
@@ -88,6 +88,7 @@ def upload_files(self, user_id, filename, bucket_name, signed_url=None, file_pat
 def _find_category_for_place(place, user):
     """
     Finds a pre-defined category for a given place based on user's mapping rules.
+    The most specific rule decides. If it is marked "ask Claude", there is no category yet.
     """
     if not place:
         return None
@@ -99,7 +100,7 @@ def _find_category_for_place(place, user):
         match_type=PlaceCategoryMapping.MatchType.EXACT
     ).first()
     if exact_match:
-        return exact_match.category
+        return None if exact_match.ask_claude else exact_match.category
 
     # 2. Check for 'contains' matches
     # Longer keywords are more specific, so they win over broad ones like "CAFE"
@@ -110,7 +111,7 @@ def _find_category_for_place(place, user):
     for rule in contains_rules:
         # Case-insensitive check
         if rule.place_keyword.lower() in place.lower():
-            return rule.category
+            return None if rule.ask_claude else rule.category
 
     return None
 
@@ -270,110 +271,63 @@ def process_statement_import(self, bucket_name, object_key):
             bank_statement.save()
         raise self.retry(exc=e) # Повторить задачу в случае ошибки
 
-def _gpt_model(prompt):
-    response = oai_client.chat.completions.create(
-        model="gpt-4o",
-        messages=[
-            {"role": "user", "content": prompt}
-        ],
-        temperature=0
-    )
-    result = response.choices[0].message.content.strip()
-    return result
+    try:
+        start_categorization(bank_statement.user)
+    except Exception:
+        # The statement itself is loaded; the expenses stay in the review queue
+        logger.exception('Could not start categorization after statement %s', bank_statement.id)
 
-def _ya_model(prompt):
-    model = ya_sdk.models.completions("yandexgpt", model_version="rc")
-    model = model.configure(temperature=0)
-    result = model.run(
-        [
-            {"role": "system", "text": "Ты — полезный ассистент, который помогает классифицировать транзакции."},
-            {
-                "role": "user",
-                "text": prompt,
-            }
-        ]
-    )
-    return result.alternatives[0].text.strip()
+
+def start_categorization(user=None):
+    """Queues requests to Claude about the expenses of one user, or of all users. Returns the task ids."""
+    if not settings.ANTHROPIC_API_KEY:
+        return []
+    task_ids = []
+    for owner in [user] if user else User.objects.order_by('id'):
+        ids = list(waiting(owner).values_list('id', flat=True))
+        for start in range(0, len(ids), settings.BATCH_CATEGORIZATION_SIZE):
+            batch = ids[start:start + settings.BATCH_CATEGORIZATION_SIZE]
+            task_ids.append(categorize_transactions_batch.delay(owner.id, batch).id)
+    return task_ids
+
 
 @shared_task(bind=True, max_retries=3, default_retry_delay=60)
-def categorize_transactions_batch(self, transaction_ids):
-    log_entry = GptLog.objects.create(
-        celery_task_id=self.request.id,
-        model_name='yandexgpt'
-    )
-    
+def categorize_transactions_batch(self, user_id, transaction_ids):
+    user = User.objects.get(id=user_id)
+    expenses = list(waiting(user).filter(id__in=transaction_ids).select_related('currency'))
+    if not expenses:
+        return 'No transactions to categorize in this batch (they might have been processed already).'
+
+    request = build_request(user, expenses)
+    # A retry has the same task id, so it continues the same log
+    log, _ = GptLog.objects.update_or_create(celery_task_id=self.request.id, defaults={
+        'model_name': settings.CATEGORIZATION_MODEL,
+        'prompt': f'{request.system}\n\n{request.text}',
+        'status': GptLog.Status.PENDING,
+        'error_message': '',
+    })
     try:
-        transactions = Transaction.objects.filter(category__isnull=True, id__in=transaction_ids)
-        if not transactions.exists():
-            result_message = "No transactions to categorize in this batch (they might have been processed already)."
-            log_entry.status = GptLog.Status.SUCCESS
-            log_entry.result = result_message
-            log_entry.save()
-            return result_message
-
-        categories = ExpenseCategory.objects.filter(for_categorized=True)
-
-        categories_list = []
-
-        for category in categories:
-            if category.parent_category:
-                parent_category = ExpenseCategory.objects.filter(id = category.parent_category.id).first()
-                categories_list.append(f'{category.id}-{parent_category.name}:{category.name}')
-            else:
-                categories_list.append(f'{category.id}-Main:{category.name}')
-
-
-        categories_str = ';'.join(categories_list)
-
-        # Готовим батч для GPT
-        prompt = (
-            f"Вот список категорий транзакций разделенных знаком \";\" каждая и в формате <id категории>-<название родительсой категории>:<название категории>: {categories_str}.\n"
-            f"Для каждой строки определи, к какой категории из списка она относится. "
-            "Ответ верни в формате: <номер строки>. <категория>.\n\n"
-        )
-        for i, t in enumerate(transactions, 1):
-            prompt += f"{i}. {t.place} \n"
-       
-        prompt += "\nТолько категории, никаких комментариев."
-        
-        # Сохраняем промпт в лог
-        log_entry.prompt = prompt
-        log_entry.save(update_fields=['prompt'])
-
-        # Отправляем в OpenAI
-        result = _ya_model(prompt)
-        
-        # Сохраняем результат в лог
-        log_entry.result = result
-        log_entry.status = GptLog.Status.SUCCESS
-        log_entry.save(update_fields=['result', 'status', 'updated_at'])
-
-        with db_transaction.atomic():
-            lines = result.splitlines()
-            for line, transaction in zip(lines, transactions):
-                expense_category = ExpenseCategory.objects.filter(id = 1).first()
-                parts = line.split('.')
-                if len(parts) >= 2:
-                    category_id = parts[1].strip().split('-')[0].strip()
-                    if category_id:
-                        expense_category = ExpenseCategory.objects.filter(id = int(category_id)).first()
-
-                transaction.category = expense_category
-                transaction.save(update_fields=["category"])
-                TransactionCategoryLog.objects.create(
-                    transaction=transaction,
-                    category_log=parts[1].strip(),
-                    gpt_log=log_entry
-                )
-            
-                
-        return f"Categorized {transactions.count()} transactions successfully."
+        log.result, log.model_name = ask(request)
+        saved = save_answers(request, log.result, log)
     except Exception as e:
-        # В случае ошибки обновляем лог
-        log_entry.status = GptLog.Status.FAILED
-        log_entry.error_message = str(e)
-        log_entry.save(update_fields=['status', 'error_message', 'updated_at'])
-        raise self.retry(exc=e)
+        log.status = GptLog.Status.FAILED
+        log.error_message = str(e) or repr(e)
+        log.save()
+        if _is_temporary(e):
+            raise self.retry(exc=e)
+        if isinstance(e, (anthropic.APIError, UnusableAnswer)):
+            return f'Claude gave no categories, the expenses stay in the queue: {log.error_message}'
+        raise
+    log.status = GptLog.Status.SUCCESS
+    log.save()
+    return f'Claude answered about {saved} of {len(expenses)} transactions.'
+
+
+def _is_temporary(error):
+    if isinstance(error, anthropic.APIStatusError):
+        return error.status_code == 429 or error.status_code >= 500
+    return isinstance(error, anthropic.APIConnectionError)
+
 
 @shared_task(bind=True, max_retries=3, default_retry_delay=180)
 def upload_exchange_rates_task(self, start_date_str=None, end_date_str=None, extra_currency=None, only_extra=False):

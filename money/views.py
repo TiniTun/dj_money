@@ -21,7 +21,7 @@ from .forms import BankExportFilesForm, DateCurrencyExchangeForm
 from .decorators import token_required
 from .utils.halyk_parser import normalize_halyk_csv
 from .utils.s3_utils import get_s3_client
-from .tasks import process_statement_import, categorize_transactions_batch, upload_files, upload_exchange_rates_task
+from .tasks import process_statement_import, start_categorization, upload_files, upload_exchange_rates_task
 
 
 from .parsers.bcc_parser import BccStatementParser
@@ -167,26 +167,9 @@ def parse_statement_files(request):
 @require_POST
 @token_required
 def run_batch_categorization(request):
-    # 1. Select all transactions without a category
-    qs = Transaction.objects.filter(category__isnull = True, transaction_type = 'expense', place__isnull = False).order_by('id')
-    ids = list(qs.values_list('id', flat=True))
-
-    # 2. Split into bundles of 10
-    def chunks(lst, n):
-        # Yield successive n-sized chunks from lst
-        for i in range(0, len(lst), n):
-            yield lst[i:i + n]
-
-    batches = list(chunks(ids, settings.BATCH_CATEGORIZATION_SIZE))
-    task_ids = []
-
-    # 3. Run a task for each bundle
-    for batch in batches:
-        task = categorize_transactions_batch.delay(batch)
-        task_ids.append(task.id)
-
+    task_ids = start_categorization()
     return JsonResponse({'results': {
         "status": "success",
-        "message": f"Task started successfully: {len(batches)} batches created. Transaction to be categorized: {len(ids)}",
+        "message": f"Task started successfully: {len(task_ids)} batches created.",
         "celery_task_ids": task_ids
     }}, status=200)

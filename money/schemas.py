@@ -96,10 +96,16 @@ class ReviewItemOut(Schema):
     can_remember: bool
     mixed: bool  # different categories were chosen for this place before
     same_place: int  # other expenses of this place in the queue
+    category: HintOut | None  # Claude's answer that waits for a check
+
+
+class ReviewTotalsOut(Schema):
+    pending: int  # without a category
+    applied: int  # categorized by Claude, not checked yet
 
 
 class ReviewOut(Schema):
-    total: int  # the whole queue, not only this page
+    totals: ReviewTotalsOut  # whole tabs, not only this page
     has_more: bool
     items: list[ReviewItemOut]
 
@@ -115,5 +121,9 @@ class ReviewChoiceIn(Schema):
     remember: bool = False
 
 
+class ReviewConfirmIn(Schema):
+    ids: list[int]
+
+
 class ReviewChoiceOut(Schema):
-    updated: list[int]  # expenses that got the category
+    updated: list[int]  # expenses that the owner's answer was applied to

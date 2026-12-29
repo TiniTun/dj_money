@@ -10,8 +10,7 @@ boto3
 redis
 celery[redis]
 beautifulsoup4
-openai
-yandex-cloud-ml-sdk
+anthropic==2.25.0
 flower
 django-celery-beat
 django-celery-results
