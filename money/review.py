@@ -5,9 +5,10 @@ from collections import defaultdict
 
 from django.contrib.auth.models import User
 from django.db import transaction as db_transaction
-from django.db.models import QuerySet
+from django.db.models import Case, F, QuerySet, Value, When
+from django.utils import timezone
 
-from money.models import ExpenseCategory, PlaceCategoryMapping, Transaction
+from money.models import CategorySuggestion, ExpenseCategory, PlaceCategoryMapping, Transaction
 
 PAGE_SIZE = 50
 MAX_HINTS = 3
@@ -27,6 +28,13 @@ def queue(user: User) -> QuerySet[Transaction]:
     return expenses(user).filter(category__isnull=True).order_by('-date', '-id')
 
 
+def awaiting_check(user: User) -> QuerySet[Transaction]:
+    """Expenses with a category from Claude that the owner has neither confirmed nor changed, also in the admin."""
+    return expenses(user).filter(
+        suggestion__status=CategorySuggestion.Status.APPLIED, category=F('suggestion__category'),
+    ).order_by('-date', '-id')
+
+
 def can_remember(tx: Transaction) -> bool:
     return bool(tx.place) and len(tx.place) <= MAX_KEYWORD
 
@@ -43,14 +51,19 @@ class PlaceHistory:
     """Which categories the user chose before, by place."""
 
     def __init__(self, user: User):
-        self.categories = {c.id: c for c in ExpenseCategory.objects.filter(user=user, for_categorized=True)}
-        self.purchases = defaultdict(list)  # place in lower case -> [(category id, amount, currency id)]
-        rows = expenses(user).filter(category__in=self.categories).exclude(place__isnull=True).exclude(place='')
-        for place, *purchase in rows.values_list('place', 'category_id', 'amount', 'currency_id'):
+        self.categories = {c.id: c for c in ExpenseCategory.objects.filter(
+            user=user, for_categorized=True).select_related('parent_category').order_by('id')}
+        self.purchases = defaultdict(list)  # place in lower case -> [(category id, amount, currency id, code)]
+        self.names = {}  # place in lower case -> as the bank writes it
+        # Unchecked answers of Claude are not the user's choices, so it must not learn from them
+        rows = (
+            expenses(user).filter(category__in=self.categories).exclude(place__isnull=True).exclude(place='')
+            .exclude(pk__in=awaiting_check(user)).order_by('date', 'id')
+        )
+        for place, *purchase in rows.values_list('place', 'category_id', 'amount', 'currency_id', 'currency__code'):
             self.purchases[place.lower()].append(purchase)
-        self.words = {}
-        for place in rows.values_list('place', flat=True).distinct():  # in the original case, for place_words
-            self.words.setdefault(place.lower(), place_words(place))
+            self.names.setdefault(place.lower(), place)
+        self.words = {place: place_words(name) for place, name in self.names.items()}
         frequency = defaultdict(int)
         for words in self.words.values():
             for word in words:
@@ -70,26 +83,33 @@ class PlaceHistory:
         """Category ids by how close the past purchases are to this one: in the place and in the amount."""
         scores = defaultdict(float)
         for place, similarity in places.items():
-            for category_id, amount, currency_id in self.purchases[place]:
+            for category_id, amount, currency_id, _ in self.purchases[place]:
                 closeness = OTHER_CURRENCY_WEIGHT
                 if currency_id == tx.currency_id and amount and tx.amount:
                     closeness = math.exp(-abs(math.log(abs(tx.amount / amount))))
                 scores[category_id] += similarity * closeness
         return sorted(scores, key=lambda category_id: (-scores[category_id], category_id))
 
+    def similar(self, place: str) -> dict[str, float]:
+        """Other places that share enough words with this one -> how similar they are."""
+        words = place_words(place)
+        return {
+            other: similarity for other, other_words in self.words.items()
+            if other != place.lower() and (similarity := self._similarity(words, other_words)) >= SIMILAR_FROM
+        }
+
     def hints(self, tx: Transaction) -> list[ExpenseCategory]:
-        if not tx.place:
-            return []
-        same = tx.place.lower()
-        ranked = self._ranked({same: 1}, tx) if same in self.purchases else []
-        if len(ranked) < MAX_HINTS:
-            words = place_words(tx.place)
-            similar = {
-                place: similarity for place, other in self.words.items()
-                if place != same and (similarity := self._similarity(words, other)) >= SIMILAR_FROM
-            }
-            ranked += [category_id for category_id in self._ranked(similar, tx) if category_id not in ranked]
-        return [self.categories[category_id] for category_id in ranked[:MAX_HINTS]]
+        suggestion = getattr(tx, 'suggestion', None)
+        ranked = []
+        if suggestion and suggestion.status == CategorySuggestion.Status.PENDING:
+            ranked.append(suggestion.category_id)
+        if tx.place:
+            same = tx.place.lower()
+            if same in self.purchases:
+                ranked += self._ranked({same: 1}, tx)
+            ranked += self._ranked(self.similar(tx.place), tx)
+        found = [self.categories[category_id] for category_id in dict.fromkeys(ranked) if category_id in self.categories]
+        return found[:MAX_HINTS]
 
     def is_mixed(self, place: str | None) -> bool:
         return len({category_id for category_id, *_ in self.purchases.get((place or '').lower(), [])}) > 1
@@ -107,9 +127,25 @@ def choose(user: User, tx: Transaction, category: ExpenseCategory, remember: boo
         # A "contains" rule with the same text and category would break the unique constraint
         PlaceCategoryMapping.objects.update_or_create(
             user=user, place_keyword=tx.place, category=category,
-            defaults={'match_type': PlaceCategoryMapping.MatchType.EXACT},
+            defaults={'match_type': PlaceCategoryMapping.MatchType.EXACT, 'ask_claude': False},
         )
         same_place = list(queue(user).filter(place__iexact=tx.place).values_list('id', flat=True))
         expenses(user).filter(pk__in=same_place).update(category=category)
         updated += same_place
+    CategorySuggestion.objects.filter(transaction__in=updated).update(
+        status=Case(
+            When(category=category, then=Value(CategorySuggestion.Status.CONFIRMED)),
+            default=Value(CategorySuggestion.Status.CHANGED),
+        ),
+        resolved_at=timezone.now(),
+    )
     return updated
+
+
+def confirm(user: User, ids: list[int]) -> list[int]:
+    """The owner agrees with Claude's categories. Returns the expenses that were still waiting for that."""
+    confirmed = list(awaiting_check(user).filter(pk__in=ids).values_list('id', flat=True))
+    CategorySuggestion.objects.filter(
+        transaction__in=confirmed, status=CategorySuggestion.Status.APPLIED,
+    ).update(status=CategorySuggestion.Status.CONFIRMED, resolved_at=timezone.now())
+    return confirmed

@@ -161,9 +161,6 @@ YANDEX_SECRET_KEY = env('YANDEX_SECRET_KEY')
 YANDEX_BUCKET = env('YANDEX_BUCKET')
 YANDEX_ENDPOINT= env('YANDEX_ENDPOINT')
 
-YANDEX_GPT_SECRET_KEY= env('YANDEX_GPT_SECRET_KEY')
-YANDEX_ID_FOLDER= env('YANDEX_ID_FOLDER')
-
 CELERY_BROKER_URL = env('CELERY_BROKER_URL')
 CELERY_RESULT_BACKEND = 'django-db'
 
@@ -183,9 +180,12 @@ CELERY_BEAT_SCHEDULE = {
     },
 }
 
-OPENAI_API_KEY = env('OPENAI_API_KEY')
-
-BATCH_CATEGORIZATION_SIZE = 10
+# Without a key Claude is not asked, and expenses without a rule wait for the owner on /review
+ANTHROPIC_API_KEY = env('ANTHROPIC_API_KEY', default='')
+CATEGORIZATION_MODEL = env('CATEGORIZATION_MODEL', default='claude-opus-5-6')
+# Comma-separated words that are hidden from Claude, e.g. family names in merchant strings
+CATEGORIZATION_MASK_WORDS = env.list('CATEGORIZATION_MASK_WORDS', default=[])
+BATCH_CATEGORIZATION_SIZE = 25
 
 # Directory for temporary files shared between containers
 SHARED_TMP_DIR = BASE_DIR / "tmp"

@@ -71,14 +71,16 @@ export function useStatus() {
   })
 }
 
-export function useReview() {
+export type ReviewTab = 'pending' | 'applied'
+
+export function useReview(tab: ReviewTab) {
   return useInfiniteQuery({
-    queryKey: ['review'],
+    queryKey: ['review', tab],
     // A reload would drop the cards whose choice has not been sent yet.
     staleTime: Infinity,
     initialPageParam: undefined as number | undefined,
     queryFn: async ({ pageParam }) => {
-      const { data, response } = await api.GET('/api/review', { params: { query: { after: pageParam } } })
+      const { data, response } = await api.GET('/api/review', { params: { query: { tab, after: pageParam } } })
       if (!data) throw new Error(`GET /api/review failed: ${response.status}`)
       return data
     },
@@ -104,5 +106,12 @@ export async function chooseCategory(id: number, categoryId: number, remember: b
     body: { category_id: categoryId, remember },
   })
   if (!data) throw new Error(`POST /api/review/${id} failed: ${response.status}`)
+  return data.updated
+}
+
+// The owner agrees with Claude's categories. Returns the expenses that were confirmed.
+export async function confirmCategories(ids: number[]): Promise<number[]> {
+  const { data, response } = await api.POST('/api/review/confirm', { body: { ids } })
+  if (!data) throw new Error(`POST /api/review/confirm failed: ${response.status}`)
   return data.updated
 }

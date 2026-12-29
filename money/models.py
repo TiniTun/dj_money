@@ -251,6 +251,31 @@ class TransactionCategoryLog(models.Model):
         return f'{self.created_at} - {self.transaction.id} - {self.category_log}'
 
 
+class CategorySuggestion(models.Model):
+    """Claude's answer about one expense and what the owner decided about it."""
+    class Confidence(models.TextChoices):
+        HIGH = 'high', 'Уверен'
+        LOW = 'low', 'Не уверен'
+
+    class Status(models.TextChoices):
+        PENDING = 'pending', 'Ждёт владельца'
+        APPLIED = 'applied', 'Записан Claude'
+        CONFIRMED = 'confirmed', 'Подтверждён'
+        CHANGED = 'changed', 'Исправлен'
+
+    transaction = models.OneToOneField(Transaction, on_delete=models.CASCADE, related_name='suggestion')
+    category = models.ForeignKey(ExpenseCategory, on_delete=models.CASCADE)
+    confidence = models.CharField(max_length=10, choices=Confidence.choices)
+    status = models.CharField(max_length=10, choices=Status.choices)
+    model_name = models.CharField(max_length=100)
+    gpt_log = models.ForeignKey(GptLog, on_delete=models.SET_NULL, null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    resolved_at = models.DateTimeField(null=True, blank=True, help_text='When the owner decided')
+
+    def __str__(self):
+        return f'{self.transaction_id} - {self.category} - {self.status}'
+
+
 class PlaceCategoryMapping(models.Model):
     """A dictionary to automatically map a place/keyword to a category."""
     class MatchType(models.TextChoices):
@@ -261,6 +286,10 @@ class PlaceCategoryMapping(models.Model):
     place_keyword = models.CharField(max_length=255, db_index=True, help_text="Keyword to match in the transaction's place/comment.")
     category = models.ForeignKey(ExpenseCategory, on_delete=models.CASCADE, help_text="The category to assign if a match is found.")
     match_type = models.CharField(max_length=10, choices=MatchType.choices, default=MatchType.CONTAINS)
+    ask_claude = models.BooleanField(
+        'решает Claude', default=False,
+        help_text='Не ставить категорию по этому правилу, а спросить Claude: для мест, где продают разное.',
+    )
 
     class Meta:
         unique_together = ('user', 'place_keyword', 'category')

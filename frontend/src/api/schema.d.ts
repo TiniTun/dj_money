@@ -98,7 +98,7 @@ export interface paths {
         };
         /**
          * Review
-         * @description The queue, newest first; `after` is the last expense of the previous page, categorized or not.
+         * @description One tab, newest first; `after` is the last expense of the previous page, still in the tab or not.
          */
         get: operations["money_api_review"];
         put?: never;
@@ -120,6 +120,23 @@ export interface paths {
         get: operations["money_api_review_categories"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/review/confirm": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Review Confirm */
+        post: operations["money_api_review_confirm"];
         delete?: never;
         options?: never;
         head?: never;
@@ -321,15 +338,22 @@ export interface components {
             mixed: boolean;
             /** Same Place */
             same_place: number;
+            category: components["schemas"]["HintOut"] | null;
         };
         /** ReviewOut */
         ReviewOut: {
-            /** Total */
-            total: number;
+            totals: components["schemas"]["ReviewTotalsOut"];
             /** Has More */
             has_more: boolean;
             /** Items */
             items: components["schemas"]["ReviewItemOut"][];
+        };
+        /** ReviewTotalsOut */
+        ReviewTotalsOut: {
+            /** Pending */
+            pending: number;
+            /** Applied */
+            applied: number;
         };
         /** ReviewCategoryOut */
         ReviewCategoryOut: {
@@ -344,6 +368,11 @@ export interface components {
         ReviewChoiceOut: {
             /** Updated */
             updated: number[];
+        };
+        /** ReviewConfirmIn */
+        ReviewConfirmIn: {
+            /** Ids */
+            ids: number[];
         };
         /** ReviewChoiceIn */
         ReviewChoiceIn: {
@@ -474,6 +503,7 @@ export interface operations {
     money_api_review: {
         parameters: {
             query?: {
+                tab?: "pending" | "applied";
                 after?: number | null;
             };
             header?: never;
@@ -509,6 +539,30 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ReviewCategoryOut"][];
+                };
+            };
+        };
+    };
+    money_api_review_confirm: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReviewConfirmIn"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReviewChoiceOut"];
                 };
             };
         };

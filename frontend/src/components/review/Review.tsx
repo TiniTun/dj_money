@@ -1,86 +1,87 @@
 import { useState } from 'react'
-import { chooseCategory, useMe, useReview } from '@/api/queries'
-import { Alert, AlertDescription } from '@/components/ui/alert'
+import { type ReviewTab, useMe, useReview } from '@/api/queries'
 import { Button } from '@/components/ui/button'
-import { Skeleton } from '@/components/ui/skeleton'
-import { ReviewCard } from './ReviewCard'
+import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
+import { ReviewList } from './ReviewList'
 
-// The queue of expenses without a category.
+const TABS: { tab: ReviewTab; name: string }[] = [
+  { tab: 'pending', name: 'Разобрать' },
+  { tab: 'applied', name: 'Проверить за Claude' },
+]
+
+// Expenses without a category and the categories from Claude that the owner has not checked yet.
 export function Review() {
   useMe() // sets the CSRF cookie that saving needs
-  const { data, isError, hasNextPage, isFetchingNextPage, isFetchNextPageError, fetchNextPage } = useReview()
-  // Expenses that got a category here -> how many pages were loaded at that moment
-  const [done, setDone] = useState<ReadonlyMap<number, number>>(new Map())
+  const [selected, setSelected] = useState<ReviewTab>('pending')
+  const queries = { pending: useReview('pending'), applied: useReview('applied') }
+  // Expenses that have left a tab -> how many of its pages were loaded at that moment
+  const [done, setDone] = useState<Record<ReviewTab, ReadonlyMap<number, number>>>({
+    pending: new Map(),
+    applied: new Map(),
+  })
 
-  async function choose(id: number, categoryId: number, remember: boolean) {
-    const updated = await chooseCategory(id, categoryId, remember)
+  function leave(tab: ReviewTab, ids: number[]) {
+    const loadedPages = queries[tab].data?.pages.length ?? 0
     setDone((before) => {
-      const after = new Map(before)
-      for (const expense of updated) {
-        if (!after.has(expense)) after.set(expense, data?.pages.length ?? 0)
+      const after = new Map(before[tab])
+      for (const id of ids) {
+        if (!after.has(id)) after.set(id, loadedPages)
       }
-      return after
+      return { ...before, [tab]: after }
     })
   }
 
-  let content
-  if (data) {
-    const items = data.pages.flatMap((page, pageIndex) => page.items.map((item) => ({ ...item, pageIndex })))
-    // The counts come from the server with each page, so only later choices are subtracted from them.
-    const samePlace = (item: (typeof items)[number]) =>
-      item.same_place -
-      items.filter(
-        (other) =>
-          other.id !== item.id &&
-          other.title.toLowerCase() === item.title.toLowerCase() &&
-          (done.get(other.id) ?? 0) > item.pageIndex,
-      ).length
-    const left = Math.max(0, data.pages[0].total - done.size)
-    content = (
-      <>
-        <p className="text-sm text-muted-foreground">{left > 0 ? `В очереди: ${left}` : 'Всё разобрано'}</p>
-        <ul className="flex flex-col gap-3">
-          {items.map((item) => (
-            <ReviewCard
-              key={item.id}
-              item={item}
-              samePlace={samePlace(item)}
-              done={done.has(item.id)}
-              onChoose={(categoryId, remember) => choose(item.id, categoryId, remember)}
-            />
-          ))}
-        </ul>
-        {isFetchNextPageError && (
-          <Alert variant="destructive">
-            <AlertDescription>Не удалось загрузить продолжение</AlertDescription>
-          </Alert>
-        )}
-        {hasNextPage && left > 0 && (
-          <Button variant="outline" size="lg" disabled={isFetchingNextPage} onClick={() => fetchNextPage()}>
-            Показать ещё
-          </Button>
-        )}
-      </>
-    )
-  } else if (isError) {
-    content = (
-      <Alert variant="destructive">
-        <AlertDescription>Не удалось загрузить очередь. Попробуйте обновить страницу.</AlertDescription>
-      </Alert>
-    )
-  } else {
-    content = <Skeleton className="h-48" />
+  const left = (tab: ReviewTab) => {
+    const pages = queries[tab].data?.pages
+    return pages ? Math.max(0, pages[0].totals[tab] - done[tab].size) : undefined
   }
 
   return (
     <div className="mx-auto max-w-2xl p-4">
       <header className="flex items-center justify-between gap-4">
-        <h1 className="text-xl font-semibold">Разобрать</h1>
+        <h1 className="text-xl font-semibold">Категории</h1>
         <Button asChild variant="ghost">
           <a href="/">На главную</a>
         </Button>
       </header>
-      <main className="mt-4 flex flex-col gap-3">{content}</main>
+      <ToggleGroup
+        type="single"
+        variant="outline"
+        className="mt-4"
+        aria-label="Что показать"
+        value={selected}
+        // Clicking the selected item gives an empty value: ignore it, one tab is always chosen.
+        onValueChange={(value) => {
+          if (value === 'pending' || value === 'applied') setSelected(value)
+        }}
+      >
+        {TABS.map(({ tab, name }) => (
+          <ToggleGroupItem key={tab} value={tab}>
+            {left(tab) === undefined ? name : `${name} · ${left(tab)}`}
+          </ToggleGroupItem>
+        ))}
+      </ToggleGroup>
+      {TABS.map(({ tab }) => (
+        // The other tab is only hidden: removing its cards would cancel choices that are not sent yet
+        <main key={tab} hidden={tab !== selected} className="mt-4">
+          <div className="flex flex-col gap-3">
+            <ReviewList
+              tab={tab}
+              query={queries[tab]}
+              done={done[tab]}
+              left={left(tab) ?? 0}
+              onChosen={(id, updated) => {
+                leave(tab, [id])
+                leave(
+                  'pending',
+                  updated.filter((other) => other !== id),
+                )
+              }}
+              onConfirmed={(ids) => leave('applied', ids)}
+            />
+          </div>
+        </main>
+      ))}
     </div>
   )
 }

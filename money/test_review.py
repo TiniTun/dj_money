@@ -2,7 +2,7 @@ from datetime import date, timedelta
 
 from django.test import Client, TestCase
 
-from .models import PlaceCategoryMapping, Transaction
+from .models import CategorySuggestion, PlaceCategoryMapping, Transaction
 from .review import PlaceHistory
 from .testing import create_account, create_category, create_currency, create_transaction, create_user
 
@@ -59,7 +59,7 @@ class ReviewQueueTests(ReviewTestCase):
         self.spend(transaction_type='income')
         create_transaction(create_account(create_user('other'), self.aud), -10, TODAY, place='Чужое')
         body = self.get()
-        self.assertEqual(body['total'], 3)
+        self.assertEqual(body['totals'], {'pending': 3, 'applied': 0})
         self.assertEqual([item['id'] for item in body['items']], [second.id, first.id, old.id])
 
     def test_item_fields(self):
@@ -67,6 +67,7 @@ class ReviewQueueTests(ReviewTestCase):
         self.assertEqual(self.get()['items'], [{
             'id': tx.id, 'date': '2026-10-21', 'title': SHOP, 'account': 'Card', 'amount': 38.0, 'currency': 'AUD',
             'hints': [], 'can_remember': True, 'mixed': False, 'same_place': 0,
+            'category': None,
         }])
 
     def test_same_place_counts_the_other_queued_expenses(self):
@@ -99,7 +100,7 @@ class ReviewQueueTests(ReviewTestCase):
         self.assertTrue(body['has_more'])
         self.choose(txs[49], self.cafe)
         body = self.get(f'?after={txs[49].id}')
-        self.assertEqual((body['total'], [item['id'] for item in body['items']]), (51, [tx.id for tx in txs[50:]]))
+        self.assertEqual((body['totals']['pending'], [item['id'] for item in body['items']]), (51, [tx.id for tx in txs[50:]]))
         self.assertFalse(body['has_more'])
 
     def test_after_must_be_an_own_expense(self):
@@ -263,3 +264,83 @@ class ChoiceTests(ReviewTestCase):
         client.get('/api/me')
         token = client.cookies['csrftoken'].value
         self.assertEqual(self.choose(tx, self.cafe, client=client, headers={'X-CSRFToken': token}).status_code, 200)
+
+
+class ClaudeAnswersTests(ReviewTestCase):
+    def suggest(self, tx, category, status=CategorySuggestion.Status.APPLIED):
+        is_applied = status == CategorySuggestion.Status.APPLIED
+        if is_applied:
+            Transaction.objects.filter(pk=tx.pk).update(category=category)
+        return CategorySuggestion.objects.create(
+            transaction=tx, category=category, status=status, confidence='high' if is_applied else 'low')
+
+    def status_of(self, suggestion):
+        suggestion.refresh_from_db()
+        return suggestion.status
+
+    def confirm(self, *txs):
+        return self.client.post(
+            '/api/review/confirm', {'ids': [tx.id for tx in txs]}, content_type='application/json')
+
+    def test_unsure_answer_is_the_first_hint(self):
+        self.spend(-38, SHOP, category=self.cafe)
+        self.spend(-38, SHOP, category=self.home)
+        tx = self.spend(-38, SHOP)
+        self.suggest(tx, self.home, CategorySuggestion.Status.PENDING)
+        self.assertEqual([hint['name'] for hint in self.get()['items'][0]['hints']], ['Для дома', 'Кафе'])
+
+    def test_answer_is_a_hint_without_any_history(self):
+        self.suggest(self.spend(), self.sport, CategorySuggestion.Status.PENDING)
+        self.assertEqual([hint['name'] for hint in self.get()['items'][0]['hints']], ['Спорт'])
+
+    def test_tab_shows_unchecked_answers(self):
+        self.spend(-1)
+        old, new = self.spend(-2), self.spend(-3)
+        for tx in (old, new):
+            self.suggest(tx, self.cafe)
+        self.spend(-4, category=self.home)
+        foreign = create_transaction(create_account(create_user('other'), self.aud), -10, TODAY, place='Чужое')
+        self.suggest(foreign, self.cafe)
+        body = self.client.get('/api/review?tab=applied').json()
+        self.assertEqual(body['totals'], {'pending': 1, 'applied': 2})
+        self.assertEqual([item['id'] for item in body['items']], [new.id, old.id])
+        self.assertEqual(body['items'][0]['category'], {'id': self.cafe.id, 'name': 'Кафе'})
+        page = self.client.get(f'/api/review?tab=applied&after={new.id}').json()
+        self.assertEqual([item['id'] for item in page['items']], [old.id])
+
+    def test_confirmed_answers_leave_the_tab_and_keep_the_category(self):
+        first, second, waiting = self.spend(-1), self.spend(-2), self.spend(-3)
+        suggestion = self.suggest(first, self.cafe)
+        self.suggest(second, self.home)
+        pending = self.suggest(waiting, self.home, CategorySuggestion.Status.PENDING)
+        foreign = create_transaction(create_account(create_user('other'), self.aud), -10, TODAY, place='Чужое')
+        others = self.suggest(foreign, self.cafe)
+        self.assertEqual(self.confirm(first, waiting, foreign).json(), {'updated': [first.id]})
+        self.assertEqual(self.status_of(suggestion), 'confirmed')
+        self.assertIsNotNone(suggestion.resolved_at)
+        self.assertEqual(self.category_of(first), self.cafe)
+        self.assertEqual((self.status_of(pending), self.status_of(others)), ('pending', 'applied'))
+        self.assertEqual(
+            [item['id'] for item in self.client.get('/api/review?tab=applied').json()['items']], [second.id])
+
+    def test_confirm_requires_login(self):
+        self.client.logout()
+        self.assertEqual(self.confirm().status_code, 401)
+
+    def test_choice_closes_the_answer(self):
+        same, other, unsure = (self.spend(-amount) for amount in (1, 2, 3))
+        suggestions = [
+            self.suggest(same, self.cafe), self.suggest(other, self.cafe),
+            self.suggest(unsure, self.cafe, CategorySuggestion.Status.PENDING),
+        ]
+        for tx, category in ((same, self.cafe), (other, self.home), (unsure, self.cafe)):
+            self.assertEqual(self.choose(tx, category).status_code, 200)
+        self.assertEqual([self.status_of(s) for s in suggestions], ['confirmed', 'changed', 'confirmed'])
+        self.assertEqual(self.category_of(other), self.home)
+
+    def test_always_closes_the_answers_of_the_whole_place(self):
+        first, second = self.spend(-1, SHOP), self.spend(-2, SHOP)
+        suggestion = self.suggest(second, self.cafe, CategorySuggestion.Status.PENDING)
+        self.choose(first, self.home, remember=True)
+        self.assertEqual(self.category_of(second), self.home)
+        self.assertEqual(self.status_of(suggestion), 'changed')

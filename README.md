@@ -4,7 +4,7 @@
 
 ## Main Features
 - Import statements from different banks (supports CSV, XLSX, and other formats)
-- Automatic categorization of expenses and income
+- Automatic categorization of expenses: rules by place first, then Claude; `/review` is for sorting the rest and checking its answers
 - Storage of transaction history and exchange rates
 - Integration with cloud storage (e.g., Yandex S3)
 - Asynchronous task processing (parsing, uploading, categorization)
@@ -17,6 +17,7 @@
 - **Redis** — message broker for Celery
 - **Docker** and **docker-compose** — containerization and easy launch
 - **PostgreSQL** — database
+- **Claude API** (`anthropic`) — categories for expenses that no rule covers. Optional: without `ANTHROPIC_API_KEY` they wait on `/review`
 - **boto3** — working with S3-compatible storage
 
 ## Quick Start (locally via Docker)

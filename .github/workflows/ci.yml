@@ -42,9 +42,6 @@ jobs:
       YANDEX_BUCKET: ci
       YANDEX_ACCESS_KEY: ci
       YANDEX_SECRET_KEY: ci
-      YANDEX_GPT_SECRET_KEY: ci
-      YANDEX_ID_FOLDER: ci
-      OPENAI_API_KEY: ci
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7

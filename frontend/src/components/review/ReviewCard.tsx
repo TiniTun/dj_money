@@ -14,12 +14,14 @@ type ReviewCardProps = {
   item: components['schemas']['ReviewItemOut']
   // Other expenses of the same place that are still in the queue
   samePlace: number
-  // The expense already has a category
+  // The expense has left this tab
   done: boolean
   onChoose: (categoryId: number, remember: boolean) => Promise<void>
+  // The card is counting down to sending a choice, so "all correct" must not include it
+  onBusyChange: (busy: boolean) => void
 }
 
-export function ReviewCard({ item, samePlace, done, onChoose }: ReviewCardProps) {
+export function ReviewCard({ item, samePlace, done, onChoose, onBusyChange }: ReviewCardProps) {
   const [choice, setChoice] = useState<Category | null>(null)
   const [isSaving, setIsSaving] = useState(false)
   const [failed, setFailed] = useState(false)
@@ -34,6 +36,7 @@ export function ReviewCard({ item, samePlace, done, onChoose }: ReviewCardProps)
     setChoice(category)
     setFailed(false)
     setSearching(false)
+    onBusyChange(true)
     timer.current = window.setTimeout(async () => {
       setIsSaving(true)
       try {
@@ -43,18 +46,21 @@ export function ReviewCard({ item, samePlace, done, onChoose }: ReviewCardProps)
       }
       setIsSaving(false)
       setChoice(null)
+      onBusyChange(false)
     }, UNDO_MS)
   }
 
   function undo() {
     window.clearTimeout(timer.current)
     setChoice(null)
+    onBusyChange(false)
   }
 
   // "Always" on another card can categorize this expense too. The owner's own
   // choice on this card still has to be sent, so the card waits for it.
   if (done && !choice && !failed) return null
 
+  const claudeAnswer = item.category
   const title = item.title || 'Без описания'
   return (
     <li aria-label={title}>
@@ -88,12 +94,19 @@ export function ReviewCard({ item, samePlace, done, onChoose }: ReviewCardProps)
                   <AlertDescription>Не удалось сохранить. Попробуйте ещё раз.</AlertDescription>
                 </Alert>
               )}
+              {claudeAnswer && <div>{claudeAnswer.name}</div>}
               <div className="flex flex-wrap gap-2">
-                {item.hints.map((hint) => (
-                  <Button key={hint.id} variant="secondary" size="lg" onClick={() => choose(hint)}>
-                    {hint.name}
+                {claudeAnswer ? (
+                  <Button variant="secondary" size="lg" onClick={() => choose(claudeAnswer)}>
+                    Верно
                   </Button>
-                ))}
+                ) : (
+                  item.hints.map((hint) => (
+                    <Button key={hint.id} variant="secondary" size="lg" onClick={() => choose(hint)}>
+                      {hint.name}
+                    </Button>
+                  ))
+                )}
                 <Button
                   variant="outline"
                   size="lg"
