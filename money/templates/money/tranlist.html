@@ -4,9 +4,8 @@
         <th>Date</th>
         <th>Amount</th>
         <th>currency</th>
-        <th>original amount</th>
-        <th>original currency</th>
-        <th>exchange rate</th>
+        <th>foreign amount</th>
+        <th>foreign currency</th>
         <th>Expense Category</th>
         <th>Income Category</th>
         <th>transaction type</th>
@@ -17,10 +16,9 @@
         <tr>
             <td>{{ row.date }}</td>
             <td>{{ row.amount }}</td>
-            <td>{{ row.currency.code }}</td>
-            <td>{{ row.original_amount }}</td>
             <td>{{ row.account.currency.code }}</td>
-            <td>{{ row.exchange_rate }}</td>
+            <td>{{ row.foreign_amount|default_if_none:"" }}</td>
+            <td>{{ row.foreign_currency.code }}</td>
             <td>{{ row.category }}</td>
             <td>{{ row.income_category }}</td>
             <td>{{ row.transaction_type }}</td>

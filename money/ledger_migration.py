@@ -1,8 +1,7 @@
 """One-off move of the history to amounts in the account currency and to Transfer objects.
 
-Everything is written through QuerySet.update(), bulk_create() and money.transfers: the old
-Transaction.save() recomputes amounts with floats. The old columns of a migrated row (currency,
-original_amount, original_currency, to_account) stay as they were: legacy_state alone says how to read it.
+The old columns of a migrated row (currency, original_amount, original_currency, to_account) stay
+as they were: legacy_state alone says how to read it.
 """
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
@@ -10,7 +9,6 @@ from datetime import timedelta
 from decimal import Decimal
 from typing import NamedTuple
 
-from django.db import IntegrityError
 from django.db import transaction as db_transaction
 from django.db.models import Q, QuerySet, Sum
 
@@ -21,7 +19,7 @@ from money.transfers import link, mark
 
 WINDOW = timedelta(days=5)
 # Rows in these states keep the old amount, in the old `currency`
-UNCONVERTED = ('manual:currency', 'manual:duplicate')
+UNCONVERTED = ('manual:currency',)
 # The owner will change the amount of these rows, and a key made of the present one would go stale
 KEYLESS = (*UNCONVERTED, 'manual:zero')
 RATE_TOLERANCE = Decimal('0.10')  # of the market value
@@ -102,12 +100,7 @@ def _balances() -> dict[int, Decimal]:
 def _convert(tx: Transaction, old: Old, report: Report) -> None:
     """Bring the amount to the account currency, or leave the row to the owner."""
     rule, values = _converted(tx, old)
-    try:
-        with db_transaction.atomic():
-            _update(tx, **values)
-    except IntegrityError:  # the old unique key already has such a row
-        rule = 'manual'
-        _update(tx, legacy_state='manual:duplicate')
+    _update(tx, **values)
     report.rules[rule] += 1
 
 
@@ -137,13 +130,7 @@ def _checked_state(tx: Transaction, amount: Decimal) -> str:
 
 def _make_transfer(tx: Transaction, old: Old, report: Report) -> Pair | None:
     """Give the row its Transfer and, when the arrived amount is known, the other leg."""
-    try:
-        with db_transaction.atomic():
-            pair = _link_or_mark(tx, old)
-    except IntegrityError:  # the old unique key does not let the income become a transfer
-        # The state means "the amount is the old one", so what rule 2 did is taken back
-        _update(tx, amount=old.amount, foreign_amount=None, foreign_currency_id=None, legacy_state='manual:duplicate')
-        return None
+    pair = _link_or_mark(tx, old)
     report.transfers += 1
     if pair:
         report.created_legs += pair.created

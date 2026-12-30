@@ -4,12 +4,11 @@ from io import StringIO
 from unittest import mock
 
 import requests
-from django.contrib.auth.models import User
 from django.core.management import call_command
 from django.test import TestCase
 
 from .forms import DateCurrencyExchangeForm
-from .models import Account, AccountType, Currency, ExchangeRate, PlaceCategoryMapping, Transaction
+from .models import Currency, ExchangeRate, PlaceCategoryMapping, Transaction
 from .tasks import update_exchange_rates_daily, upload_exchange_rates_task
 from .testing import create_account, create_category, create_currency, create_transaction, create_user
 from .utils import frankfurter_api
@@ -127,50 +126,6 @@ class ExchangeRateTaskTests(TestCase):
         retry.assert_not_called()
 
 
-class TransactionExchangeRateTests(TestCase):
-    def setUp(self):
-        self.usd = Currency.objects.create(code='USD', name='US Dollar')
-        self.kzt = Currency.objects.create(code='KZT', name='Tenge')
-        self.user = User.objects.create(username='u')
-        self.account = Account.objects.create(
-            user=self.user, name='Kaspi', account_type=AccountType.objects.create(name='card'),
-            currency=self.kzt, balance=0,
-        )
-
-    def create_transaction(self, on_date):
-        return Transaction.objects.create(
-            user=self.user, transaction_type='expense', amount=Decimal('4500'),
-            currency=self.kzt, original_currency=self.usd, date=on_date, date_processing=on_date,
-            account=self.account,
-        )
-
-    def test_weekend_transaction_uses_last_published_rate(self):
-        ExchangeRate.objects.create(source_currency=self.usd, target_currency=self.kzt, exchange_rate=440, date=date(2026, 10, 15))
-        ExchangeRate.objects.create(source_currency=self.usd, target_currency=self.kzt, exchange_rate=450, date=date(2026, 10, 16))
-        ExchangeRate.objects.create(source_currency=self.usd, target_currency=self.kzt, exchange_rate=460, date=date(2026, 10, 19))
-
-        tx = self.create_transaction(date(2026, 10, 18))  # Sunday
-
-        self.assertEqual(Decimal(tx.exchange_rate), Decimal('450'))
-        self.assertEqual(Decimal(tx.original_amount), Decimal('10'))
-
-    def test_stale_rate_is_used_but_logged(self):
-        ExchangeRate.objects.create(source_currency=self.usd, target_currency=self.kzt, exchange_rate=450, date=date(2026, 9, 1))
-
-        with self.assertLogs('money.models', 'WARNING') as logs:
-            tx = self.create_transaction('2026-10-18')  # imports pass dates as strings
-
-        self.assertEqual(Decimal(tx.exchange_rate), Decimal('450'))
-        self.assertIn('stale', logs.output[0])
-
-    def test_missing_rate_is_logged(self):
-        with self.assertLogs('money.models', 'WARNING') as logs:
-            tx = self.create_transaction(date(2026, 10, 18))
-
-        self.assertEqual(Decimal(tx.exchange_rate), Decimal('1'))
-        self.assertIn('No exchange rate', logs.output[0])
-
-
 class DateCurrencyExchangeFormTests(TestCase):
     def setUp(self):
         Currency.objects.create(code='KZT', name='Tenge')
@@ -203,11 +158,9 @@ class ApplyCategoryRulesCommandTests(TestCase):
         PlaceCategoryMapping.objects.create(user=self.user, place_keyword='Woolworths', category=self.shops)
 
     def expense(self, place, category=None, transaction_type='expense'):
-        # place is not part of the transaction's unique key, so each one needs its own amount
         amount = -10 - Transaction.objects.count()
         return create_transaction(self.account, amount, date(2026, 10, 20), place=place, category=category,
-                                  transaction_type=transaction_type,
-                                  to_account=self.account if transaction_type == 'transfer' else None)
+                                  transaction_type=transaction_type)
 
     def run_command(self, *args):
         out = StringIO()

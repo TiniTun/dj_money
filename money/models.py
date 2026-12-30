@@ -1,15 +1,9 @@
-import logging
 from datetime import timedelta
+from decimal import Decimal
 
 from django.db import models
 from django.contrib.auth.models import User
-from django.core.exceptions import ValidationError
-from django.db import transaction
-from django.db.models.signals import post_save
-from django.dispatch import receiver
 from .validators import validate_file_extension
-
-logger = logging.getLogger(__name__)
 
 # Rates are refreshed daily, so an older one means the daily update has stopped working
 STALE_RATE_AFTER = timedelta(days=7)
@@ -184,13 +178,10 @@ class Transaction(models.Model):
     # Identifies a statement line within its account; NULL means no key and never collides
     dedup_key = models.CharField('ключ дедупликации', max_length=64, null=True, blank=True)
     # NULL: not migrated to the ledger yet; otherwise 'done', 'manual:currency', 'manual:sign',
-    # 'manual:zero', 'manual:transfer' or 'manual:duplicate'
-    legacy_state = models.CharField('состояние переноса', max_length=20, null=True, blank=True, default=None)
+    # 'manual:zero' or 'manual:transfer'
+    legacy_state = models.CharField('состояние переноса', max_length=20, null=True, blank=True, default='done')
 
     class Meta:
-        # Этот уникальный индекс предотвратит создание дубликатов транзакций
-        # при повторной загрузке одного и того же файла.
-        unique_together = ('account', 'transaction_type', 'date', 'date_processing', 'amount', 'currency', 'original_amount', 'original_currency', 'comment')
         ordering = ['-date']
         constraints = [
             models.UniqueConstraint(fields=['account', 'dedup_key'], name='unique_dedup_key_per_account'),
@@ -198,57 +189,13 @@ class Transaction(models.Model):
 
     def __str__(self):
         return f"{self.user} - {self.transaction_type} - {self.amount}"
-    
-    def save(self, *args, **kwargs):
-        if self.original_amount and self.amount:
-            self.exchange_rate = abs(float(self.amount) / float(self.original_amount))
-        elif self.exchange_rate:
-            if self.original_currency.code == 'USD' and self.currency.code != 'USD':
-                if self.amount:
-                    self.original_amount = float(self.amount) / float(self.exchange_rate)
-                else:
-                    self.amount = float(self.original_amount) * float(self.exchange_rate)
-            elif self.original_currency.code != 'USD' and self.currency.code == 'USD':
-                if self.amount:
-                    self.original_amount = float(self.amount) * float(self.exchange_rate)
-                else:
-                    self.amount = float(self.original_amount) / float(self.exchange_rate)
-        else:
-            # Rates are not published every day (weekends, holidays), so take the latest one on or before the date
-            rate_obj = ExchangeRate.objects.filter(
-                source_currency__code = 'USD',
-                target_currency = self.currency,
-                date__lte = self.date,
-            ).order_by('-date').first()
-            if rate_obj:
-                self.exchange_rate = rate_obj.exchange_rate
-                # Imports may pass the date as a string or datetime
-                on_date = self._meta.get_field('date').to_python(self.date)
-                if on_date - rate_obj.date > STALE_RATE_AFTER:
-                    logger.warning(
-                        'Exchange rate USD->%s for %s is stale: latest stored rate is from %s',
-                        self.currency.code, on_date, rate_obj.date,
-                    )
-            else:
-                logger.warning('No exchange rate USD->%s on or before %s, using 1', self.currency.code, self.date)
-                self.exchange_rate = 1 # @todo change to default value
 
-            if self.amount:
-                self.original_amount = float(self.amount) / float(self.exchange_rate)
-            elif self.original_amount:
-                self.amount = float(self.original_amount) * float(self.exchange_rate)
-
-        if self.transaction_type == 'transfer':
-            if not self.to_account:
-                raise ValidationError(f'The beneficiary\'s account is required for the "Transfer" type. {self.amount}')
-            
-            #if self.amount <= 0:
-            #    raise ValidationError('Transfer amount must be positive')
-            
-            #if self.account.balance < self.amount:
-            #    raise ValidationError('Insufficient funds on the sender\'s account')
-        
-        super(Transaction, self).save(*args, **kwargs)
+    @property
+    def shown(self) -> tuple[Decimal, Currency]:
+        """What the owner saw when paying: the merchant amount if there is one, else the amount on the account."""
+        if self.foreign_currency_id:
+            return self.foreign_amount, self.foreign_currency
+        return self.amount, self.account.currency
 
 class TransactionCashback(models.Model):
     transaction = models.ForeignKey(Transaction, on_delete=models.CASCADE)
@@ -256,16 +203,7 @@ class TransactionCashback(models.Model):
     cashback = models.DecimalField(max_digits=10, decimal_places=2)
     
     def __str__(self):
-        return f'{self.transaction.date}: {self.transaction.amount} {self.transaction.currency.code}, {self.real_amount}, {self.cashback}'
-
-#@receiver(post_save, sender=Transaction)
-#def update_account_balance(sender, instance=None, created=False, **kwargs):
-#    if created and instance.transaction_type == 'transfer':
-#        with transaction.atomic():
-#            instance.account.balance -= instance.amount
-#            instance.account.save()
-#            instance.to_account.balance += instance.amount
-#            instance.to_account.save()
+        return f'{self.transaction.date}: {self.transaction.amount} {self.transaction.account.currency.code}, {self.real_amount}, {self.cashback}'
 
 class GptLog(models.Model):
     """Model for logging requests to GPT models."""

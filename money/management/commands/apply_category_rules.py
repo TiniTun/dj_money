@@ -49,6 +49,5 @@ class Command(BaseCommand):
 
         with db_transaction.atomic():
             for category, txs in changes.items():
-                # update() skips Transaction.save, which recomputes exchange rates
                 Transaction.objects.filter(id__in=[tx.id for tx in txs]).update(category=category)
         self.stdout.write(self.style.SUCCESS(f'Recategorized {total} expenses.'))

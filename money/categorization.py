@@ -90,7 +90,7 @@ def build_request(user: User, expenses: list[Transaction]) -> Request:
     history = PlaceHistory(user)
     text = '\n'.join(
         f'<expense n="{n}" merchant={quoteattr(mask(tx.place))} '
-        f'amount="{abs(tx.amount):.2f} {tx.currency.code if tx.currency else "?"}" date="{tx.date}">\n'
+        f'amount="{abs(tx.shown[0]):.2f} {tx.shown[1].code}" date="{tx.date}">\n'
         f'{_history_text(history, tx)}\n</expense>'
         for n, tx in enumerate(expenses, 1)
     )
@@ -171,6 +171,5 @@ def _save_answer(tx: Transaction, category_id: int, confidence: str, log: GptLog
         'gpt_log': log,
     })
     if created and is_sure:
-        # update() skips Transaction.save, which recomputes exchange rates
         Transaction.objects.filter(pk=tx.pk).update(category_id=category_id)
     return created

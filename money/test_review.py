@@ -1,4 +1,5 @@
 from datetime import date, timedelta
+from decimal import Decimal
 
 from django.test import Client, TestCase
 
@@ -24,10 +25,7 @@ class ReviewTestCase(TestCase):
         self.sport = create_category(self.user, 'Спорт')
 
     def spend(self, amount=-10, place='Kiosk', category=None, on=TODAY, **kwargs):
-        tx = create_transaction(self.account, amount, on, place=place, category=category, **kwargs)
-        # The place is not in the unique key of transactions, so equal amounts on one day need different dates here
-        Transaction.objects.filter(pk=tx.pk).update(date_processing=on - timedelta(days=tx.pk))
-        return tx
+        return create_transaction(self.account, amount, on, place=place, category=category, **kwargs)
 
     def get(self, query=''):
         response = self.client.get(f'/api/review{query}')
@@ -61,6 +59,11 @@ class ReviewQueueTests(ReviewTestCase):
         body = self.get()
         self.assertEqual(body['totals'], {'pending': 3, 'applied': 0})
         self.assertEqual([item['id'] for item in body['items']], [second.id, first.id, old.id])
+
+    def test_card_shows_the_merchant_amount(self):
+        self.spend(-65, foreign_amount=Decimal('-100'), foreign_currency=create_currency('TRY'))
+        item = self.get()['items'][0]
+        self.assertEqual((item['amount'], item['currency']), (100.0, 'TRY'))
 
     def test_item_fields(self):
         tx = self.spend(-38, SHOP)
@@ -137,7 +140,7 @@ class HintTests(ReviewTestCase):
         self.assertEqual(self.hints(self.spend(-350, SHOP)), ['Для дома', 'Кафе'])
 
     def test_amount_in_another_currency_is_not_compared(self):
-        self.spend(-25, SHOP, self.cafe, currency=create_currency('KZT'))
+        self.spend(-25, SHOP, self.cafe, foreign_amount=-25, foreign_currency=create_currency('KZT'))
         self.spend(-60, SHOP, self.home)
         self.assertEqual(self.hints(self.spend(-25, SHOP)), ['Для дома', 'Кафе'])
 
@@ -166,12 +169,12 @@ class HintTests(ReviewTestCase):
                            category=create_category(other, 'Чужая'))
         self.assertEqual(self.hints(self.spend(-10, SHOP)), [])
 
-    def test_zero_amount_and_missing_currency(self):
+    def test_zero_amount(self):
         self.spend(0, SHOP, self.cafe)
         tx = self.spend(-10, SHOP)
-        Transaction.objects.filter(pk=tx.pk).update(currency=None, amount=0)
+        Transaction.objects.filter(pk=tx.pk).update(amount=0)
         item = self.get()['items'][0]
-        self.assertEqual((item['amount'], item['currency']), (0, None))
+        self.assertEqual((item['amount'], item['currency']), (0, 'AUD'))
         self.assertEqual([hint['name'] for hint in item['hints']], ['Кафе'])
 
     def test_mixed_marks_places_with_several_categories(self):
@@ -193,12 +196,6 @@ class ChoiceTests(ReviewTestCase):
         self.assertEqual(self.category_of(tx), self.cafe)
         self.assertIsNone(self.category_of(same))
         self.assertEqual(self.rules(), [])
-
-    def test_choice_does_not_recompute_the_exchange_rate(self):
-        tx = self.spend(-10)
-        Transaction.objects.filter(pk=tx.pk).update(exchange_rate='1.2345')
-        self.choose(tx, self.cafe)
-        self.assertEqual(str(Transaction.objects.get(pk=tx.pk).exchange_rate), '1.2345')
 
     def test_remember_creates_a_rule_and_clears_the_same_place_from_the_queue(self):
         tx, same = self.spend(-10, SHOP), self.spend(-20, SHOP.lower())

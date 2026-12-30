@@ -114,10 +114,17 @@ class ExpenseCategoryInLine(admin.TabularInline):
     model = ExpenseCategory
 
 class TransactionAdmin(admin.ModelAdmin):
-    list_display = ('date', 'date_processing', 'transaction_type', 'category', 'income_category', 'amount', 'currency', 'original_amount', 'original_currency', 'account', 'to_account', 'place', 'comment')
-    list_filter = ('date', 'transaction_type', 'category', 'income_category', 'account')
+    list_display = ('date', 'date_processing', 'transaction_type', 'category', 'income_category', 'amount', 'account', 'foreign_amount', 'foreign_currency', 'transfer', 'legacy_state', 'place', 'comment')
+    list_filter = ('date', 'transaction_type', 'category', 'income_category', 'account', 'legacy_state')
+    # The columns of the old scheme are kept until they are dropped, only to look at
+    readonly_fields = ('currency', 'original_amount', 'original_currency', 'exchange_rate', 'to_account')
+    raw_id_fields = ('transfer',)
+    actions = ['mark_sorted']
     form = TransactionAdminForm
-    #raw_id_fields = ['category', ]
+
+    @admin.action(description='Разобрано вручную')
+    def mark_sorted(self, request, queryset):
+        queryset.update(legacy_state='done')
 
 class IncomeCategoryAdmin(admin.ModelAdmin):
     list_display = ('name', 'parent_category', 'user',)

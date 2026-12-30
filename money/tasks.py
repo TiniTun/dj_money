@@ -294,7 +294,7 @@ def start_categorization(user=None):
 @shared_task(bind=True, max_retries=3, default_retry_delay=60)
 def categorize_transactions_batch(self, user_id, transaction_ids):
     user = User.objects.get(id=user_id)
-    expenses = list(waiting(user).filter(id__in=transaction_ids).select_related('currency'))
+    expenses = list(waiting(user).filter(id__in=transaction_ids).select_related('account__currency', 'foreign_currency'))
     if not expenses:
         return 'No transactions to categorize in this batch (they might have been processed already).'
 
