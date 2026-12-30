@@ -343,9 +343,9 @@ def test_check_fails_until_the_owner_has_sorted_the_list(self):
 
 Без кода. Это действия на проде: их делает владелец или исполнитель с его согласия.
 
-- [ ] PR в `main`, после слияния обычное обновление на Pi (как в README), `migrate`.
 - [ ] Дамп базы: `deploy/pi/backup.sh`.
-- [ ] `docker compose -f docker-compose.pi.yml exec -T web python manage.py migrate_ledger --dry-run`, отчёт отдать владельцу.
+- [ ] PR в `main`, после слияния обычное обновление на Pi (как в README), `migrate`.
+- [ ] `docker compose -f docker-compose.pi.yml exec -T web python manage.py migrate_ledger --dry-run`, отчёт отдать владельцу. Запускать, когда приложением никто не пользуется и не идёт импорт: на время работы команда держит блокировки записей.
 - [ ] Владелец принимает отчёт. Если цифры не сходятся с его ожиданиями, правятся правила в Task 3; к выкату Б не переходить.
 
 ---
