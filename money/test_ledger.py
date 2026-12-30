@@ -48,6 +48,10 @@ class DedupKeyTests(TestCase):
                   dedup_key(DAY, DAY, Decimal('-10.5'), 'Shop', nth=2)]
         self.assertEqual(len({key, *others}), 6)
 
+    def test_a_description_cannot_imitate_a_repeat(self):
+        self.assertNotEqual(dedup_key(DAY, DAY, Decimal('-10.5'), 'Shop#2'), dedup_key(DAY, DAY, Decimal('-10.5'), 'Shop', nth=2))
+        self.assertNotEqual(dedup_key(DAY, DAY, Decimal('-10.5'), '2|Shop'), dedup_key(DAY, DAY, Decimal('-10.5'), 'Shop', nth=2))
+
 
 class TransferTests(LedgerTestCase):
     def setUp(self):
