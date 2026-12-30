@@ -66,7 +66,7 @@
   - `foreign_amount` `DecimalField(14, 2, null, blank)`, `foreign_currency` (FK на `Currency`, `null`, `blank`, `PROTECT`, `related_name='+'`);
   - `transfer` (FK на `Transfer`, `null`, `blank`, `SET_NULL`, `related_name='legs'`);
   - `dedup_key` `CharField(64, null, blank)` и `UniqueConstraint(fields=['account', 'dedup_key'], name='unique_dedup_key_per_account')`;
-  - `legacy_state` `CharField(20, null, blank, default=None)`. Значения: `None` (не перенесена), `'done'`, `'manual:currency'`, `'manual:sign'`, `'manual:zero'`, `'manual:transfer'`.
+  - `legacy_state` `CharField(20, null, blank, default=None)`. Значения: `None` (не перенесена), `'done'`, `'manual:currency'`, `'manual:sign'`, `'manual:zero'`, `'manual:transfer'`, `'manual:duplicate'`.
 - Старые поля, `unique_together` и `save()` не трогаются.
 
 - [ ] **Step 1: тест** в `money/test_ledger.py`, класс `SchemaTests` (в `setUp` пользователь, валюта AUD, счета `self.account` и `self.savings`; `DAY = date(2026, 10, 20)`):
@@ -208,7 +208,7 @@ def pending() -> QuerySet[Transaction]                 # legacy_state is null or
 2. Иначе `original_currency` равна валюте счёта и `original_amount` не ноль (`rule2`):
    - `amount` = `|original_amount|` со знаком старого `amount`; если старый `amount` ноль, знак берётся у `original_amount`;
    - если старый `amount` не ноль: `foreign_amount` = `|старый amount|` с тем же знаком, что новый `amount`, `foreign_currency` = старая `currency`;
-   - `currency` становится валютой счёта.
+   - старые поля, включая `currency`, не переписываются: повторный запуск узнаёт перенесённые записи по `legacy_state`, а старые значения остаются как свидетельство до Task 8.
 3. Иначе состояние `manual:currency`, суммы не трогаются (`manual`).
 4. Запись, прошедшая правило 1 или 2, получает `manual:zero` при `amount == 0`, `manual:sign` при расходе с плюсом, доходе с минусом или переводе с плюсом, иначе `done`.
 
@@ -219,7 +219,9 @@ def pending() -> QuerySet[Transaction]                 # legacy_state is null or
 7. Сумма встречной записи: `|старый original_amount|`, если старая `original_currency` равна валюте `to_account`; иначе `|старый amount|`, если старая `currency` равна валюте `to_account`; иначе `mark(tx)` и `manual:transfer`.
 8. На `to_account` ищется запись типа `income` без перевода, в состоянии `done`, с `amount`, равным сумме из п. 7, и `date` в пределах `WINDOW` от даты перевода; из нескольких берётся ближайшая по дате, затем с меньшим `id`. Нашлась: `link(tx, income)`. Не нашлась: через `bulk_create` создаётся запись на `to_account` (`amount` из п. 7 с плюсом, те же `user`, `date`, `date_processing`, `comment`, тип `transfer`, `currency` = валюта `to_account`, `legacy_state='done'`, ключа нет) и `link(tx, она)`.
 
-Шаг 3: каждой записи с `statement_import` и без ключа ставится `dedup_key(date_processing, date, amount, comment, nth)`. `nth` считается по счёту в порядке `id`: первая запись с такими четырьмя значениями получает 1, следующая 2.
+Правка каждой записи в шаге 1 и работа с каждым переводом в шаге 2 идут в своей точке сохранения. Если старый уникальный ключ не даёт записать результат (две записи стали одинаковыми по его полям), правка этой записи откатывается, запись получает `manual:duplicate` и попадает в отчёт. Такое возможно только до выката Б, то есть в пробном запуске Task 4: к настоящему запуску старого ключа уже нет.
+
+Шаг 3: каждой записи с `statement_import` и без ключа, кроме записей в состоянии `manual:currency` и `manual:duplicate` (их сумма ещё не в валюте счёта), ставится `dedup_key(date_processing, date, amount, comment, nth)`. `nth` считается по счёту в порядке `id`: первая запись с такими четырьмя значениями получает 1, следующая 2.
 
 - [ ] **Step 1: тесты**, класс `LedgerMigrationTests`. В `setUp`: пользователь; валюты `self.usd_cur`, `self.aud_cur`, `self.kzt_cur`; счета `self.usd`, `self.aud`, `self.kzt`, `self.kzt2` с именами `'usd'`, `'aud'`, `'kzt'`, `'kzt2'`; `self.salary` (`IncomeCategory`); `self.statement` (`BankExportFiles`). Помощник `old(account, amount, currency, original_amount, original_currency, on=DAY, **fields)` создаёт запись фабрикой и через `update()` выставляет старые поля и `fields` ровно как передано (фабрика пересчитывает их в `save()`). `self.state(tx)` читает запись заново и отдаёт `(amount, foreign_amount, foreign_currency, legacy_state)`.
 
@@ -566,7 +568,7 @@ def test_category_rule_applies_to_expenses_only(self):
 
 - [ ] PR в `main`, слияние.
 - [ ] На Pi: остановить `web` и воркеры Celery; `deploy/pi/backup.sh`; обновить образ; `migrate`.
-- [ ] `migrate_ledger --dry-run`: отчёт совпадает с принятым в Task 4 (новые записи за прошедшие дни допустимы).
+- [ ] `migrate_ledger --dry-run`: отчёт совпадает с принятым в Task 4. Допустимые отличия: новые записи за прошедшие дни и записи, которые в Task 4 были `manual:duplicate`, а теперь переносятся по правилам.
 - [ ] `migrate_ledger`.
 - [ ] Запустить сервисы. Проверить дашборд за текущий месяц и загрузить одну свежую выписку дважды: второй раз `New transactions: 0`.
 - [ ] Откат, если что-то не так: остановить сервисы, восстановить дамп, вернуть прежний образ.
