@@ -1,7 +1,8 @@
 """One-off move of the history to amounts in the account currency and to Transfer objects.
 
 Everything is written through QuerySet.update(), bulk_create() and money.transfers: the old
-Transaction.save() recomputes amounts with floats.
+Transaction.save() recomputes amounts with floats. The old columns of a migrated row (currency,
+original_amount, original_currency, to_account) stay as they were: legacy_state alone says how to read it.
 """
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
@@ -9,6 +10,7 @@ from datetime import timedelta
 from decimal import Decimal
 from typing import NamedTuple
 
+from django.db import IntegrityError
 from django.db import transaction as db_transaction
 from django.db.models import Q, QuerySet, Sum
 
@@ -17,6 +19,8 @@ from money.models import Account, Transaction
 from money.transfers import link, mark
 
 WINDOW = timedelta(days=5)
+# Rows in these states keep the old amount, in the old `currency`
+UNCONVERTED = ('manual:currency', 'manual:duplicate')
 
 
 @dataclass
@@ -63,7 +67,7 @@ def migrate(dry_run: bool = False) -> Report:
             _make_transfer(tx, old, report)
     _set_keys(report)
 
-    report.manual_rows = list(pending().order_by('id').select_related('account', 'currency'))
+    report.manual_rows = list(pending().order_by('id').select_related('account__currency', 'currency'))
     report.manual = [(tx.id, tx.legacy_state) for tx in report.manual_rows]
     after = _balances()
     names = Account.objects.filter(id__in=after).order_by('id').values_list('id', 'name')
@@ -79,56 +83,75 @@ def _balances() -> dict[int, Decimal]:
 
 def _convert(tx: Transaction, old: Old, report: Report) -> None:
     """Bring the amount to the account currency, or leave the row to the owner."""
+    rule, values = _converted(tx, old)
+    try:
+        with db_transaction.atomic():
+            _update(tx, **values)
+    except IntegrityError:  # the old unique key already has such a row
+        rule = 'manual'
+        _update(tx, legacy_state='manual:duplicate')
+    report.rules[rule] += 1
+
+
+def _converted(tx: Transaction, old: Old) -> tuple[str, dict]:
+    """The rule that fits the row and the values it gives."""
     account_currency_id = tx.account.currency_id
     if old.currency_id == account_currency_id:
-        report.rules['rule1'] += 1
-        _update(tx, legacy_state=_checked_state(tx))
-        return
+        return 'rule1', {'legacy_state': _checked_state(tx, old.amount)}
     # A non-zero amount without a currency cannot become a foreign amount, and dropping it would lose it
     foreign_is_clear = old.currency_id is not None or not old.amount
     if old.original_currency_id == account_currency_id and old.original_amount and foreign_is_clear:
-        report.rules['rule2'] += 1
-        tx.amount = abs(old.original_amount).copy_sign(old.amount or old.original_amount)
-        values = {'amount': tx.amount, 'currency_id': account_currency_id}
+        amount = abs(old.original_amount).copy_sign(old.amount or old.original_amount)
+        values = {'amount': amount, 'legacy_state': _checked_state(tx, amount)}
         if old.amount:
             values.update(foreign_amount=old.amount, foreign_currency_id=old.currency_id)
-        _update(tx, **values, legacy_state=_checked_state(tx))
-        return
-    report.rules['manual'] += 1
-    _update(tx, legacy_state='manual:currency')
+        return 'rule2', values
+    return 'manual', {'legacy_state': 'manual:currency'}
 
 
-def _checked_state(tx: Transaction) -> str:
-    if tx.amount == 0:
+def _checked_state(tx: Transaction, amount: Decimal) -> str:
+    if amount == 0:
         return 'manual:zero'
-    if (tx.amount > 0) != (tx.transaction_type == 'income'):
+    if (amount > 0) != (tx.transaction_type == 'income'):
         return 'manual:sign'
     return 'done'
 
 
 def _make_transfer(tx: Transaction, old: Old, report: Report) -> None:
     """Give the row its Transfer and, when the arrived amount is known, the other leg."""
+    try:
+        with db_transaction.atomic():
+            other_leg = _link_or_mark(tx, old)
+    except IntegrityError:  # the old unique key does not let the income become a transfer
+        # The state means "the amount is the old one", so what rule 2 did is taken back
+        _update(tx, amount=old.amount, foreign_amount=None, foreign_currency_id=None, legacy_state='manual:duplicate')
+        return
     report.transfers += 1
+    report.linked_incomes += other_leg == 'income'
+    report.created_legs += other_leg == 'created'
+
+
+def _link_or_mark(tx: Transaction, old: Old) -> str | None:
+    """Where the other leg came from: 'income', 'created' or None when there is none."""
     if tx.legacy_state != 'done':
         mark(tx)
-        return
+        return None
     arrived = _arrived_amount(tx, old)
     if arrived is None:
         mark(tx)
         _update(tx, legacy_state='manual:transfer')
-        return
+        return None
     income = _find_income(tx, arrived)
     if income:
-        report.linked_incomes += 1
         link(tx, income)
-        return
-    report.created_legs += 1
+        return 'income'
     [leg] = Transaction.objects.bulk_create([Transaction(
         user_id=tx.user_id, account=tx.to_account, transaction_type='transfer', amount=arrived,
         currency_id=tx.to_account.currency_id, original_currency=None, date=tx.date,
         date_processing=tx.date_processing, comment=tx.comment, legacy_state='done',
     )])
     link(tx, leg)
+    return 'created'
 
 
 def _arrived_amount(tx: Transaction, old: Old) -> Decimal | None:
@@ -158,7 +181,8 @@ def _set_keys(report: Report) -> None:
     for account_id, key in Transaction.objects.filter(dedup_key__isnull=False).values_list('account_id', 'dedup_key'):
         taken[account_id].add(key)
     last_nth = Counter()
-    for tx in Transaction.objects.filter(statement_import__isnull=False, dedup_key__isnull=True).order_by('id'):
+    rows = Transaction.objects.filter(statement_import__isnull=False, dedup_key__isnull=True)
+    for tx in rows.exclude(legacy_state__in=UNCONVERTED).order_by('id'):
         line = (tx.date_processing, tx.date, tx.amount, tx.comment)
         while True:
             last_nth[tx.account_id, line] += 1

@@ -1,6 +1,6 @@
 from django.core.management.base import BaseCommand, CommandError
 
-from money.ledger_migration import Report, migrate, pending
+from money.ledger_migration import UNCONVERTED, Report, migrate, pending
 from money.models import Transaction
 
 REASONS = {
@@ -9,6 +9,7 @@ REASONS = {
     'manual:sign': 'знак суммы не подходит к типу записи',
     'manual:zero': 'нулевая сумма',
     'manual:transfer': 'неизвестен счёт или сумма встречной записи',
+    'manual:duplicate': 'совпадает с другой записью по старому ключу',
 }
 
 
@@ -31,7 +32,7 @@ class Command(BaseCommand):
             self.stdout.write(self.style.SUCCESS('Изменения сохранены.'))
 
     def check_pending(self):
-        rows = list(pending().order_by('id').select_related('account', 'currency'))
+        rows = list(pending().order_by('id').select_related('account__currency', 'currency'))
         self.print_rows(rows)
         if rows:
             raise CommandError(f'Не разобрано записей: {len(rows)}.')
@@ -41,7 +42,7 @@ class Command(BaseCommand):
         self.stdout.write(f'Обработано записей: {sum(report.rules.values())}')
         self.stdout.write(f'  сумма уже в валюте счёта: {report.rules["rule1"]}')
         self.stdout.write(f'  сумма переведена в валюту счёта: {report.rules["rule2"]}')
-        self.stdout.write(f'  валюта не подошла, суммы не тронуты: {report.rules["manual"]}')
+        self.stdout.write(f'  суммы не тронуты, нужно решение владельца: {report.rules["manual"]}')
         self.stdout.write(f'Создано переводов: {report.transfers}')
         self.stdout.write(f'  доходов связано с переводами: {report.linked_incomes}')
         self.stdout.write(f'  встречных записей создано: {report.created_legs}')
@@ -57,7 +58,9 @@ class Command(BaseCommand):
 
     def print_rows(self, rows: list[Transaction]):
         for tx in rows:
-            currency = tx.currency.code if tx.currency else 'валюта не указана'
+            # A converted row keeps the old currency column, but its amount is in the account currency
+            currency = tx.currency if tx.legacy_state in (None, *UNCONVERTED) else tx.account.currency
+            code = currency.code if currency else 'валюта не указана'
             reason = REASONS.get(tx.legacy_state, 'причина не описана')
             state = f'{tx.legacy_state} ({reason})' if tx.legacy_state else reason
-            self.stdout.write(f'  {tx.id} · {tx.date} · {tx.account.name} · {tx.amount} {currency} · {state}')
+            self.stdout.write(f'  {tx.id} · {tx.date} · {tx.account.name} · {tx.amount} {code} · {state}')

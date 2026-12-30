@@ -287,3 +287,61 @@ class LedgerMigrationTests(TestCase):
         self.assertIn(f'{wrong_sign.id} · 2026-10-20 · usd · 65.00 USD · manual:sign', real.getvalue())
         self.assertIn('usd: 100.00 → 165.00', real.getvalue())
         self.assertNotIn('kzt: ', real.getvalue())  # unchanged balances are not listed
+
+    def test_rule_2_keeps_the_old_columns(self):
+        tx = self.old(self.usd, -100, self.aud_cur, Decimal('65'), self.usd_cur)
+        migrate()
+        tx.refresh_from_db()
+        self.assertEqual((tx.amount, tx.currency, tx.original_amount, tx.original_currency),
+                         (Decimal('-65'), self.aud_cur, Decimal('65'), self.usd_cur))
+
+    def test_rows_the_old_key_would_merge_are_left_for_the_owner(self):
+        first = self.old(self.usd, -100, self.aud_cur, Decimal('65'), self.usd_cur)
+        second = self.old(self.usd, -101, self.aud_cur, Decimal('65'), self.usd_cur)
+        report = migrate()
+        self.assertEqual(self.state(first), (Decimal('-65'), Decimal('-100'), self.aud_cur, 'done'))
+        self.assertEqual(self.state(second), (Decimal('-101'), None, None, 'manual:duplicate'))
+        self.assertEqual(report.manual, [(second.id, 'manual:duplicate')])
+        self.assertEqual(report.rules, {'rule2': 1, 'manual': 1})
+
+    def test_transfer_the_old_key_blocks_is_left_as_it_was(self):
+        out = self.old(self.aud, -100, self.usd_cur, Decimal('-150'), self.aud_cur, transaction_type='transfer', to_account=self.usd)
+        income = self.old(self.usd, 100, self.usd_cur, Decimal('100'), self.usd_cur, transaction_type='income')
+        # As a transfer the income would equal this row
+        blocker = self.old(self.usd, 100, self.usd_cur, Decimal('100'), self.usd_cur, transaction_type='transfer', to_account=self.aud)
+        report = migrate()
+        self.assertEqual(self.state(out), (Decimal('-100'), None, None, 'manual:duplicate'))
+        self.assertEqual(report.manual, [(out.id, 'manual:duplicate'), (blocker.id, 'manual:sign')])
+        for tx in (out, income, blocker):
+            tx.refresh_from_db()
+        self.assertEqual((out.transfer, income.transfer, income.transaction_type), (None, None, 'income'))
+        self.assertEqual(list(Transfer.objects.all()), [blocker.transfer])
+        self.assertEqual((report.transfers, report.linked_incomes, report.created_legs), (1, 0, 0))
+
+    def test_transfer_through_rule_2_uses_the_old_values(self):
+        out = self.old(self.usd, -100, self.aud_cur, Decimal('65'), self.usd_cur, transaction_type='transfer', to_account=self.aud)
+        migrate()
+        legs = Transaction.objects.get(pk=out.pk).transfer.legs.order_by('amount')
+        self.assertEqual([(leg.account, leg.amount) for leg in legs], [(self.usd, Decimal('-65')), (self.aud, Decimal('100'))])
+
+    def test_key_of_a_rule_2_statement_row_uses_the_converted_amount(self):
+        tx = self.old(self.usd, -100, self.aud_cur, Decimal('65'), self.usd_cur, statement_import=self.statement, comment='Shop')
+        migrate()
+        self.assertEqual(Transaction.objects.get(pk=tx.pk).dedup_key, dedup_key(DAY, DAY, Decimal('-65'), 'Shop'))
+
+    def test_rows_left_for_the_owner_get_no_key(self):
+        unknown = self.old(self.usd, -100, self.aud_cur, Decimal('-30000'), self.kzt_cur, statement_import=self.statement)
+        self.old(self.usd, -100, self.aud_cur, Decimal('65'), self.usd_cur, statement_import=self.statement)
+        duplicate = self.old(self.usd, -101, self.aud_cur, Decimal('65'), self.usd_cur, statement_import=self.statement)
+        self.assertEqual(migrate().keys, 1)
+        for tx in (unknown, duplicate):
+            self.assertIsNone(Transaction.objects.get(pk=tx.pk).dedup_key)
+
+    def test_command_prints_amounts_in_the_currency_they_are_in(self):
+        self.old(self.usd, -100, self.aud_cur, Decimal('65'), self.usd_cur)
+        self.old(self.usd, -101, self.aud_cur, Decimal('65'), self.usd_cur)
+        self.old(self.usd, 50, self.aud_cur, Decimal('30'), self.usd_cur)
+        out = StringIO()
+        call_command('migrate_ledger', stdout=out)
+        self.assertIn('-101.00 AUD · manual:duplicate (совпадает с другой записью по старому ключу)', out.getvalue())
+        self.assertIn('30.00 USD · manual:sign', out.getvalue())
