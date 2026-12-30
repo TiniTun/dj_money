@@ -1,11 +1,13 @@
 from datetime import date, timedelta
 from decimal import Decimal
+from unittest import mock
 
 from django.test import TestCase
 
 from .dedup import dedup_key
 from .importing import foreign_part, import_rows
 from .models import BankExportFiles, BankSource, PlaceCategoryMapping, Transaction
+from .tasks import process_statement_import
 from .testing import create_account, create_category, create_currency, create_transaction, create_user
 
 DAY = date(2026, 10, 20)
@@ -111,3 +113,36 @@ class ImportRowsTests(TestCase):
         PlaceCategoryMapping.objects.create(user=self.user, place_keyword='Shop', category=self.food)
         self.run_import(self.row(-10, place='Shop'), self.row(10, place='Shop'))
         self.assertEqual([tx.category for tx in Transaction.objects.order_by('amount')], [self.food, None])
+
+    def test_settlement_in_another_currency_than_the_account_leaves_foreign_empty(self):
+        self.assertEqual(foreign_part(Decimal('-45000'), 'AUD-USD', Decimal('0.65'), self.kzt), (None, None))
+
+    def test_amounts_are_rounded_to_cents_before_equal_lines_are_numbered(self):
+        result = self.run_import(self.row(Decimal('-10.001')), self.row(Decimal('-10.002')))
+        self.assertEqual((result.created, result.skipped, Transaction.objects.count()), (2, 0, 2))
+
+    def test_incoming_transfer_names_the_source_account(self):
+        self.run_import(self.row(100, type='transfer', to_account='KZ00'))
+        self.assertEqual(Transaction.objects.get().transfer.note, 'со счёта KZ00')
+
+    def test_a_row_dated_after_the_line_is_adopted_within_the_window(self):
+        create_transaction(self.account, -10, DAY + timedelta(days=5))
+        create_transaction(self.account, -12, DAY + timedelta(days=6))
+        result = self.run_import(self.row(-10), self.row(-12))
+        self.assertEqual((result.adopted, result.created), (1, 1))
+
+    def test_task_loads_rows_of_the_header_account_and_writes_the_note(self):
+        BankSource.objects.filter(pk=self.statement.source_id).update(parser='Fake')
+        rows = [self.row(-10), self.row(-12)]
+        for row in rows:
+            del row['account_id']
+        header = {'account_number': 'AU01', 'currency': 'AUD'}
+        parser = mock.Mock(return_value=mock.Mock(parse=lambda: {'header': header, 'transactions': rows}))
+        with (mock.patch('money.tasks.get_s3_client'),
+              mock.patch.dict('money.tasks.PARSER_MAP', {'Fake': parser}),
+              mock.patch('money.tasks.start_categorization')):
+            process_statement_import.apply(args=['bucket', self.statement.id])
+        self.statement.refresh_from_db()
+        self.assertEqual(self.account.transaction_set.count(), 2)
+        self.assertEqual(self.statement.notes,
+                         'New transactions: 2. Matched to existing: 0. Skipped duplicates: 0.')

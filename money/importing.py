@@ -2,7 +2,7 @@
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import timedelta
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
 from django.db.models.functions import Length
 
@@ -50,6 +50,8 @@ def import_rows(statement: BankExportFiles, header: dict, rows: list[dict]) -> I
             result.errors.append(f'No date or amount in transaction: {row}. Skipping.')
             result.skipped += 1
             continue
+        # The key, the numbering and the database all see the same value
+        amount = amount.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
 
         date_processing = row.get('trans_date') or on
         description = row.get('description') or ''
@@ -79,7 +81,8 @@ def foreign_part(amount: Decimal, pair: str | None, rate,
     if len(codes) != 2 or not rate:
         return nothing
     merchant, settled = codes
-    if merchant == account_currency.code or 'USD' not in codes:
+    # `amount` is in the account currency, so the pair must have been settled in it
+    if settled != account_currency.code or merchant == settled or 'USD' not in codes:
         return nothing
     currency = Currency.objects.filter(code=merchant).first()
     if not currency:
@@ -109,6 +112,7 @@ def _adopt(statement, account, amount, date_processing, key) -> bool:
     [tx] = candidates
     tx.dedup_key = key
     tx.statement_import = statement
+    # The type stays as the owner set it, even for a transfer line
     tx.save(update_fields=['dedup_key', 'statement_import'])
     return True
 
@@ -127,7 +131,8 @@ def _create(statement, account, row, amount, on, date_processing, description, k
         currency=None, original_currency=None,
     )
     if row['type'] == 'transfer':
-        mark(tx, note=f'на счёт {row["to_account"]}')
+        direction = 'на счёт' if amount < 0 else 'со счёта'
+        mark(tx, note=f'{direction} {row["to_account"]}')
 
 
 def _find_category_for_place(place, user):

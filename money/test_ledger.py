@@ -8,8 +8,9 @@ from django.db.models import ProtectedError
 from django.test import TestCase
 
 from .dedup import dedup_key
+from .importing import import_rows
 from .ledger_migration import migrate
-from .models import BankExportFiles, BankSource, ExchangeRate, IncomeCategory, Transaction, Transfer
+from .models import Account, BankExportFiles, BankSource, ExchangeRate, IncomeCategory, Transaction, Transfer
 from .testing import create_account, create_category, create_currency, create_transaction, create_user
 from .transfers import TransferError, link, mark, unlink
 
@@ -290,6 +291,20 @@ class LedgerMigrationTests(TestCase):
         self.assertIn(f'{wrong_sign.id} · 2026-10-20 · usd · 65.00 USD · manual:sign', real.getvalue())
         self.assertIn('usd: 100.00 USD → 165.00 USD', real.getvalue())
         self.assertNotIn('kzt: ', real.getvalue())  # unchanged balances are not listed
+
+    def test_importing_the_line_of_a_migrated_row_again_adds_nothing(self):
+        Account.objects.filter(pk=self.usd.pk).update(account_number='US01')
+        # An old import kept a purchase abroad in the merchant currency, the account amount beside it
+        abroad = {'comment': 'Shop abroad', 'statement_import': self.statement}
+        self.old(self.usd, -100, self.aud_cur, Decimal('-65'), self.usd_cur, **abroad)
+        self.old(self.usd, -7, self.usd_cur, Decimal('0'), self.usd_cur, comment='Shop', statement_import=self.statement)
+        migrate()
+        line = {'account_id': 'US01', 'real_date': DAY, 'trans_date': DAY, 'type': 'expense', 'place': ''}
+        result = import_rows(self.statement, {}, [
+            {**line, 'amount': Decimal('-65'), 'description': 'Shop abroad', 'currency': 'AUD-USD', 'rate': '0.65'},
+            {**line, 'amount': Decimal('-7'), 'description': 'Shop'},
+        ])
+        self.assertEqual((result.skipped, result.created, result.adopted, Transaction.objects.count()), (2, 0, 0, 2))
 
     def test_rule_2_keeps_the_old_columns(self):
         tx = self.old(self.usd, -100, self.aud_cur, Decimal('65'), self.usd_cur)
