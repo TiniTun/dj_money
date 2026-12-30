@@ -18,6 +18,8 @@ from .models import PlaceCategoryMapping
 from .models import BankSource
 from .models import TransactionCategoryLog
 from .models import CategorySuggestion
+from .models import Institution
+from .models import Transfer
 
 admin.site.register(Currency)
 admin.site.register(BankCard)
@@ -96,6 +98,12 @@ class CategorySuggestionAdmin(admin.ModelAdmin):
     search_fields = ('transaction__place',)
     raw_id_fields = ('transaction', 'gpt_log')
     list_select_related = ('transaction', 'category')
+
+admin.site.register(Institution)
+
+@admin.register(Transfer)
+class TransferAdmin(admin.ModelAdmin):
+    list_display = ('id', 'created_at', 'note', 'user')
 
 @admin.register(BankSource)
 class BankSourceAdmin(admin.ModelAdmin):

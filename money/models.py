@@ -71,6 +71,18 @@ class AccountType(models.Model):
     def __str__(self):
         return self.name
 
+class Institution(models.Model):
+    """A bank or another organisation that holds accounts."""
+    name = models.CharField('название', max_length=255)
+    country = models.CharField('страна', max_length=2)
+
+    class Meta:
+        verbose_name = 'организация'
+        verbose_name_plural = 'организации'
+
+    def __str__(self):
+        return self.name
+
 class Account(models.Model):
     user = models.ForeignKey(User, on_delete=models.CASCADE)
     name = models.CharField(max_length=255)
@@ -80,6 +92,11 @@ class Account(models.Model):
     default = models.BooleanField(default=False)
     account_number = models.CharField(max_length=255, default='')
     balance = models.DecimalField(max_digits=10, decimal_places=2)
+    institution = models.ForeignKey(
+        Institution, verbose_name='организация', on_delete=models.SET_NULL, null=True, blank=True,
+    )
+    has_statements = models.BooleanField('есть выписки', default=True)
+    is_active = models.BooleanField('действующий', default=True)
 
     def __str__(self):
         return self.name
@@ -120,6 +137,19 @@ class BankExportFiles(models.Model):
     def __str__(self):
         return f"Import {self.id} to {self.uploaded_at.strftime('%Y-%m-%d %H:%M')} - {self.status}"
 
+class Transfer(models.Model):
+    """Links the legs of one movement of money between the owner's accounts."""
+    user = models.ForeignKey(User, verbose_name='пользователь', on_delete=models.CASCADE)
+    note = models.TextField('заметка', blank=True)
+    created_at = models.DateTimeField('создан', auto_now_add=True)
+
+    class Meta:
+        verbose_name = 'перевод'
+        verbose_name_plural = 'переводы'
+
+    def __str__(self):
+        return f'Перевод {self.pk}'
+
 class Transaction(models.Model):
     TRANSACTION_TYPE = (
         ('expense', 'Расход'),
@@ -131,7 +161,7 @@ class Transaction(models.Model):
     category = models.ForeignKey(ExpenseCategory, on_delete=models.SET_NULL, null=True, blank=True)
     income_category = models.ForeignKey(IncomeCategory, on_delete=models.SET_NULL, null=True, blank=True)
     transaction_type = models.CharField(max_length=10, choices=TRANSACTION_TYPE)
-    amount = models.DecimalField(max_digits=10, decimal_places=2)
+    amount = models.DecimalField(max_digits=14, decimal_places=2)
     currency = models.ForeignKey(Currency, default=1, on_delete=models.SET_NULL, null=True, blank=True)
     original_amount = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
     original_currency = models.ForeignKey(Currency, default=1, on_delete=models.SET_NULL, related_name='%(class)s_original_currency', null=True, blank=True)
@@ -140,15 +170,31 @@ class Transaction(models.Model):
     date_processing = models.DateField(default=None)
     comment = models.TextField(blank=True)
     place = models.TextField(blank=True, null=True)
-    account = models.ForeignKey(Account, on_delete=models.CASCADE, default=1)
+    account = models.ForeignKey(Account, on_delete=models.PROTECT, default=1)
     to_account = models.ForeignKey(Account, on_delete=models.CASCADE, related_name='%(class)s_to_account', null=True, blank=True)
     statement_import = models.ForeignKey(BankExportFiles, on_delete=models.SET_NULL, null=True, blank=True, related_name='transactions')
+    # The amount in the currency of the purchase, when it differs from the account currency
+    foreign_amount = models.DecimalField('сумма в иностранной валюте', max_digits=14, decimal_places=2, null=True, blank=True)
+    foreign_currency = models.ForeignKey(
+        Currency, verbose_name='иностранная валюта', on_delete=models.PROTECT, related_name='+', null=True, blank=True,
+    )
+    transfer = models.ForeignKey(
+        Transfer, verbose_name='перевод', on_delete=models.SET_NULL, related_name='legs', null=True, blank=True,
+    )
+    # Identifies a statement line within its account; NULL means no key and never collides
+    dedup_key = models.CharField('ключ дедупликации', max_length=64, null=True, blank=True)
+    # NULL: not migrated to the ledger yet; otherwise 'done', 'manual:currency', 'manual:sign',
+    # 'manual:zero', 'manual:transfer' or 'manual:duplicate'
+    legacy_state = models.CharField('состояние переноса', max_length=20, null=True, blank=True, default=None)
 
     class Meta:
         # Этот уникальный индекс предотвратит создание дубликатов транзакций
         # при повторной загрузке одного и того же файла.
         unique_together = ('account', 'transaction_type', 'date', 'date_processing', 'amount', 'currency', 'original_amount', 'original_currency', 'comment')
         ordering = ['-date']
+        constraints = [
+            models.UniqueConstraint(fields=['account', 'dedup_key'], name='unique_dedup_key_per_account'),
+        ]
 
     def __str__(self):
         return f"{self.user} - {self.transaction_type} - {self.amount}"
