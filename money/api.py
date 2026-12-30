@@ -134,7 +134,7 @@ def review(request, tab: Literal['pending', 'applied'] = 'pending', after: int |
     """One tab, newest first; `after` is the last expense of the previous page, still in the tab or not."""
     pending, applied = queue(request.user), awaiting_check(request.user)
     page = (applied if tab == 'applied' else pending).select_related(
-        'account__currency', 'foreign_currency', 'category', 'suggestion')
+        'account__currency', 'currency', 'foreign_currency', 'category', 'suggestion')
     if after is not None:
         last = get_object_or_404(expenses(request.user), pk=after)
         page = page.filter(Q(date__lt=last.date) | Q(date=last.date, id__lt=last.id))

@@ -4,9 +4,11 @@ from io import StringIO
 from unittest import mock
 
 import requests
+from django.contrib import admin
 from django.core.management import call_command
 from django.test import TestCase
 
+from .admin import TransactionAdmin
 from .forms import DateCurrencyExchangeForm
 from .models import Currency, ExchangeRate, PlaceCategoryMapping, Transaction
 from .tasks import update_exchange_rates_daily, upload_exchange_rates_task
@@ -146,6 +148,24 @@ class DateCurrencyExchangeFormTests(TestCase):
 
         self.assertFalse(form.is_valid())
         self.assertIn('extra_currency', form.errors)
+
+
+class MarkSortedAdminActionTests(TestCase):
+    def test_only_rows_waiting_for_the_owner_are_marked(self):
+        account = create_account(create_user(), create_currency('AUD'))
+        waiting, not_migrated, done = (create_transaction(account, -n, date(2026, 10, 20)) for n in (1, 2, 3))
+        Transaction.objects.filter(pk=waiting.pk).update(legacy_state='manual:sign')
+        Transaction.objects.filter(pk=not_migrated.pk).update(legacy_state=None)
+        model_admin = TransactionAdmin(Transaction, admin.site)
+
+        with mock.patch.object(model_admin, 'message_user') as message_user:
+            model_admin.mark_sorted(None, Transaction.objects.all())
+
+        self.assertEqual(
+            [Transaction.objects.get(pk=tx.pk).legacy_state for tx in (waiting, not_migrated, done)],
+            ['done', None, 'done'],
+        )
+        message_user.assert_called_once_with(None, 'Отмечено разобранными записей: 1')
 
 
 class ApplyCategoryRulesCommandTests(TestCase):

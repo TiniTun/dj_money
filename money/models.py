@@ -185,17 +185,32 @@ class Transaction(models.Model):
         ordering = ['-date']
         constraints = [
             models.UniqueConstraint(fields=['account', 'dedup_key'], name='unique_dedup_key_per_account'),
+            models.CheckConstraint(
+                condition=models.Q(foreign_amount__isnull=True, foreign_currency__isnull=True)
+                | models.Q(foreign_amount__isnull=False, foreign_currency__isnull=False),
+                name='foreign_pair_both_or_neither',
+                violation_error_message='Сумма и валюта у продавца заполняются вместе',
+            ),
         ]
 
     def __str__(self):
         return f"{self.user} - {self.transaction_type} - {self.amount}"
 
     @property
+    def amount_currency(self) -> Currency:
+        """The currency `amount` is in."""
+        # Temporary: a row without a sum in the account currency keeps the old one. Goes away with the old
+        # columns once the owner has sorted these rows.
+        if self.legacy_state == 'manual:currency' and self.currency_id:
+            return self.currency
+        return self.account.currency
+
+    @property
     def shown(self) -> tuple[Decimal, Currency]:
-        """What the owner saw when paying: the merchant amount if there is one, else the amount on the account."""
+        """What the owner saw when paying: the merchant amount if there is one, else `amount`."""
         if self.foreign_currency_id:
             return self.foreign_amount, self.foreign_currency
-        return self.amount, self.account.currency
+        return self.amount, self.amount_currency
 
 class TransactionCashback(models.Model):
     transaction = models.ForeignKey(Transaction, on_delete=models.CASCADE)

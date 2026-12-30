@@ -34,6 +34,10 @@ class SchemaTests(LedgerTestCase):
         with self.assertRaises(IntegrityError), transaction.atomic():
             Transaction.objects.filter(pk=second.pk).update(dedup_key='k')
 
+    def test_half_of_the_foreign_pair_is_refused(self):
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            create_transaction(self.account, -10, DAY, foreign_currency=self.aud)
+
     def test_account_with_transactions_cannot_be_deleted(self):
         create_transaction(self.account, -10, DAY)
         with self.assertRaises(ProtectedError):
@@ -314,9 +318,11 @@ class LedgerMigrationTests(TestCase):
     def test_command_prints_amounts_in_the_currency_they_are_in(self):
         self.old(self.usd, -100, self.aud_cur, Decimal('65'), self.usd_cur)
         self.old(self.usd, 50, self.aud_cur, Decimal('30'), self.usd_cur)
+        self.old(self.usd, -70, self.aud_cur, Decimal('-30000'), self.kzt_cur)  # stays in the old currency
         out = StringIO()
         call_command('migrate_ledger', stdout=out)
         self.assertIn('30.00 USD · manual:sign', out.getvalue())
+        self.assertIn('-70.00 AUD · manual:currency (нет суммы в валюте счёта)', out.getvalue())
 
     def add_rates(self):
         """1 USD = 1.5 AUD = 500 KZT."""

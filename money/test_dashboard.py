@@ -10,7 +10,7 @@ from .dashboard.spending import Total, recent, spending_transactions, total_for,
 from .dashboard.status import (
     RatesStatus, account_freshness, failed_imports, freshness_level, rates_status, stuck_pending_count,
 )
-from .models import BankExportFiles, BankSource, ExchangeRate, ExpenseCategory
+from .models import BankExportFiles, BankSource, ExchangeRate, ExpenseCategory, Transaction
 from .testing import create_account, create_category, create_currency, create_transaction, create_user
 
 
@@ -122,6 +122,16 @@ class SpendingTests(TestCase):
         create_transaction(self.account, Decimal('-65'), date(2026, 10, 20),
                            foreign_amount=Decimal('-100'), foreign_currency=create_currency('TRY'))  # no TRY rate needed
         self.assertEqual(self.total(), Total(amount=Decimal('65'), unconverted=0))
+
+    def test_unsorted_history_row_is_converted_from_its_old_currency(self):
+        usd, kzt = create_currency('USD'), create_currency('KZT')
+        for currency, rate in ((kzt, '450'), (self.aud, '1.5')):
+            ExchangeRate.objects.create(source_currency=usd, target_currency=currency,
+                                        exchange_rate=Decimal(rate), date=date(2026, 10, 16))
+        self.book = RateBook(['AUD', 'KZT'], until=date(2026, 10, 31))
+        tx = create_transaction(self.account, Decimal('-4500'), date(2026, 10, 20))
+        Transaction.objects.filter(pk=tx.pk).update(legacy_state='manual:currency', currency=kzt)
+        self.assertEqual(self.total(), Total(amount=Decimal('15'), unconverted=0))
 
     def test_unconverted_are_counted_not_summed(self):
         kzt_account = create_account(self.user, create_currency('KZT'), name='Kaspi')

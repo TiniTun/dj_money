@@ -124,7 +124,9 @@ class TransactionAdmin(admin.ModelAdmin):
 
     @admin.action(description='Разобрано вручную')
     def mark_sorted(self, request, queryset):
-        queryset.update(legacy_state='done')
+        # A row the migration has not reached (NULL) would be skipped by it forever if marked as done
+        changed = queryset.filter(legacy_state__startswith='manual').update(legacy_state='done')
+        self.message_user(request, f'Отмечено разобранными записей: {changed}')
 
 class IncomeCategoryAdmin(admin.ModelAdmin):
     list_display = ('name', 'parent_category', 'user',)
