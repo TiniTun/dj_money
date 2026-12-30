@@ -6,7 +6,7 @@ original_amount, original_currency, to_account) stay as they were: legacy_state 
 """
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import date, timedelta
 from decimal import Decimal
 from typing import NamedTuple
 
@@ -14,13 +14,18 @@ from django.db import IntegrityError
 from django.db import transaction as db_transaction
 from django.db.models import Q, QuerySet, Sum
 
+from money.dashboard.currency import RateBook
 from money.dedup import dedup_key
-from money.models import Account, Transaction
+from money.models import Account, Currency, Transaction
 from money.transfers import link, mark
 
 WINDOW = timedelta(days=5)
 # Rows in these states keep the old amount, in the old `currency`
 UNCONVERTED = ('manual:currency', 'manual:duplicate')
+# The owner will change the amount of these rows, and a key made of the present one would go stale
+KEYLESS = (*UNCONVERTED, 'manual:zero')
+RATE_TOLERANCE = Decimal('0.10')  # of the market value
+NEAR_INCOME = Decimal('0.05')  # of the created leg
 
 
 @dataclass
@@ -35,6 +40,9 @@ class Report:
     balances: dict[int, tuple[str, Decimal, Decimal]] = field(default_factory=dict)
     # The rows of `manual` as the run left them: after a dry run the database has the old ones again
     manual_rows: list[Transaction] = field(default_factory=list)
+    # Converted by the rules, but worth a look: (transaction id, 'rate' or 'income')
+    doubtful: list[tuple[int, str]] = field(default_factory=list)
+    doubtful_rows: list[Transaction] = field(default_factory=list)  # one for each item of `doubtful`
 
 
 class Old(NamedTuple):
@@ -43,6 +51,13 @@ class Old(NamedTuple):
     currency_id: int | None
     original_amount: Decimal | None
     original_currency_id: int | None
+
+
+class Pair(NamedTuple):
+    """A transfer that got its second leg in this run."""
+    out: Transaction
+    arrived: Decimal
+    created: bool  # False: an income was linked
 
 
 def pending() -> QuerySet[Transaction]:
@@ -57,15 +72,17 @@ def migrate(dry_run: bool = False) -> Report:
     rows = [
         (tx, Old(tx.amount, tx.currency_id, tx.original_amount, tx.original_currency_id))
         for tx in Transaction.objects.filter(legacy_state__isnull=True).order_by('id')
-        .select_related('account', 'to_account').select_for_update(of=('self',))
+        .select_related('account__currency', 'to_account__currency').select_for_update(of=('self',))
     ]
     # Every amount is converted before the first transfer looks for its income
     for tx, old in rows:
         _convert(tx, old, report)
-    for tx, old in rows:
-        if tx.transaction_type == 'transfer' and not tx.transfer_id:
-            _make_transfer(tx, old, report)
+    pairs = [
+        _make_transfer(tx, old, report) for tx, old in rows
+        if tx.transaction_type == 'transfer' and not tx.transfer_id
+    ]
     _set_keys(report)
+    _find_doubtful([tx for tx, _ in rows], [pair for pair in pairs if pair], report)
 
     report.manual_rows = list(pending().order_by('id').select_related('account__currency', 'currency'))
     report.manual = [(tx.id, tx.legacy_state) for tx in report.manual_rows]
@@ -117,46 +134,49 @@ def _checked_state(tx: Transaction, amount: Decimal) -> str:
     return 'done'
 
 
-def _make_transfer(tx: Transaction, old: Old, report: Report) -> None:
+def _make_transfer(tx: Transaction, old: Old, report: Report) -> Pair | None:
     """Give the row its Transfer and, when the arrived amount is known, the other leg."""
     try:
         with db_transaction.atomic():
-            other_leg = _link_or_mark(tx, old)
+            pair = _link_or_mark(tx, old)
     except IntegrityError:  # the old unique key does not let the income become a transfer
         # The state means "the amount is the old one", so what rule 2 did is taken back
         _update(tx, amount=old.amount, foreign_amount=None, foreign_currency_id=None, legacy_state='manual:duplicate')
-        return
+        return None
     report.transfers += 1
-    report.linked_incomes += other_leg == 'income'
-    report.created_legs += other_leg == 'created'
+    if pair:
+        report.created_legs += pair.created
+        report.linked_incomes += not pair.created
+    return pair
 
 
-def _link_or_mark(tx: Transaction, old: Old) -> str | None:
-    """Where the other leg came from: 'income', 'created' or None when there is none."""
+def _link_or_mark(tx: Transaction, old: Old) -> Pair | None:
+    # to_account will be dropped, so a transfer of one leg keeps the destination in its note
+    note = f'на счёт {tx.to_account.name}' if tx.to_account else ''
     if tx.legacy_state != 'done':
-        mark(tx)
+        mark(tx, note=note)
         return None
     arrived = _arrived_amount(tx, old)
     if arrived is None:
-        mark(tx)
+        mark(tx, note=note)
         _update(tx, legacy_state='manual:transfer')
         return None
     income = _find_income(tx, arrived)
     if income:
         link(tx, income)
-        return 'income'
+        return Pair(tx, arrived, created=False)
     [leg] = Transaction.objects.bulk_create([Transaction(
         user_id=tx.user_id, account=tx.to_account, transaction_type='transfer', amount=arrived,
         currency_id=tx.to_account.currency_id, original_currency=None, date=tx.date,
         date_processing=tx.date_processing, comment=tx.comment, legacy_state='done',
     )])
     link(tx, leg)
-    return 'created'
+    return Pair(tx, arrived, created=True)
 
 
 def _arrived_amount(tx: Transaction, old: Old) -> Decimal | None:
     """What arrived at to_account, in its currency; None when the old row does not say."""
-    if tx.to_account_id is None or tx.to_account_id == tx.account_id:
+    if tx.to_account_id is None or tx.to_account_id == tx.account_id or tx.to_account.user_id != tx.user_id:
         return None
     currency_id = tx.to_account.currency_id
     # The importer wrote 0 as original_amount when it did not know it
@@ -168,11 +188,44 @@ def _arrived_amount(tx: Transaction, old: Old) -> Decimal | None:
 
 
 def _find_income(tx: Transaction, arrived: Decimal) -> Transaction | None:
-    incomes = Transaction.objects.filter(
+    return min(_incomes_near(tx).filter(amount=arrived), key=lambda income: (abs(income.date - tx.date), income.id), default=None)
+
+
+def _incomes_near(tx: Transaction) -> QuerySet[Transaction]:
+    """Free incomes on the destination account around the date of the transfer."""
+    return Transaction.objects.filter(
         user_id=tx.user_id, account_id=tx.to_account_id, transaction_type='income', transfer__isnull=True,
-        legacy_state='done', amount=arrived, date__range=(tx.date - WINDOW, tx.date + WINDOW),
+        legacy_state='done', date__range=(tx.date - WINDOW, tx.date + WINDOW),
     )
-    return min(incomes, key=lambda income: (abs(income.date - tx.date), income.id), default=None)
+
+
+def _find_doubtful(rows: list[Transaction], pairs: list[Pair], report: Report) -> None:
+    """List what the rules converted but the owner should look at; nothing is changed."""
+    if not rows:
+        return
+    codes = dict(Currency.objects.values_list('id', 'code'))
+    book = RateBook(codes.values(), until=max(tx.date for tx in rows))
+    doubts = set()  # a transfer converted by rule 2 can have a wrong rate twice
+    for tx in rows:
+        if tx.foreign_amount and _is_off_market(
+                book, tx.foreign_amount, codes[tx.foreign_currency_id], tx.amount, tx.account.currency.code, tx.date):
+            doubts.add((tx.id, 'rate'))
+    for tx, arrived, created in pairs:
+        if _is_off_market(book, -tx.amount, tx.account.currency.code, arrived, tx.to_account.currency.code, tx.date):
+            doubts.add((tx.id, 'rate'))
+        if created and any(0 < abs(income.amount - arrived) <= NEAR_INCOME * arrived for income in _incomes_near(tx)):
+            doubts.add((tx.id, 'income'))
+    report.doubtful = sorted(doubts)
+    by_id = {tx.id: tx for tx in rows}
+    report.doubtful_rows = [by_id[pk] for pk, _ in report.doubtful]
+
+
+def _is_off_market(book: RateBook, amount: Decimal, code: str, actual: Decimal, actual_code: str, on: date) -> bool:
+    """Whether `actual` is too far from `amount` at the market rate; without a rate there is nothing to compare."""
+    if code == actual_code:
+        return False
+    market = book.convert(amount, code, actual_code, on)
+    return market is not None and abs(actual - market) > RATE_TOLERANCE * abs(market)
 
 
 def _set_keys(report: Report) -> None:
@@ -182,7 +235,7 @@ def _set_keys(report: Report) -> None:
         taken[account_id].add(key)
     last_nth = Counter()
     rows = Transaction.objects.filter(statement_import__isnull=False, dedup_key__isnull=True)
-    for tx in rows.exclude(legacy_state__in=UNCONVERTED).order_by('id'):
+    for tx in rows.exclude(legacy_state__in=KEYLESS).order_by('id'):
         line = (tx.date_processing, tx.date, tx.amount, tx.comment)
         while True:
             last_nth[tx.account_id, line] += 1

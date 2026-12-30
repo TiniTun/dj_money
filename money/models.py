@@ -184,7 +184,7 @@ class Transaction(models.Model):
     # Identifies a statement line within its account; NULL means no key and never collides
     dedup_key = models.CharField('ключ дедупликации', max_length=64, null=True, blank=True)
     # NULL: not migrated to the ledger yet; otherwise 'done', 'manual:currency', 'manual:sign',
-    # 'manual:zero' or 'manual:transfer'
+    # 'manual:zero', 'manual:transfer' or 'manual:duplicate'
     legacy_state = models.CharField('состояние переноса', max_length=20, null=True, blank=True, default=None)
 
     class Meta:

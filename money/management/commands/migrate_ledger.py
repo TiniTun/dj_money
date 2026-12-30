@@ -1,7 +1,7 @@
 from django.core.management.base import BaseCommand, CommandError
 
 from money.ledger_migration import UNCONVERTED, Report, migrate, pending
-from money.models import Transaction
+from money.models import Account, Transaction
 
 REASONS = {
     None: 'ещё не перенесена',
@@ -10,6 +10,10 @@ REASONS = {
     'manual:zero': 'нулевая сумма',
     'manual:transfer': 'неизвестен счёт или сумма встречной записи',
     'manual:duplicate': 'совпадает с другой записью по старому ключу',
+}
+DOUBTS = {
+    'rate': 'курс сильно отличается от рыночного',
+    'income': 'рядом есть похожий доход на счёте получателя',
 }
 
 
@@ -48,13 +52,20 @@ class Command(BaseCommand):
         self.stdout.write(f'  встречных записей создано: {report.created_legs}')
         self.stdout.write(f'Ключей дедупликации поставлено: {report.keys}')
 
-        changed = [balance for balance in report.balances.values() if balance[1] != balance[2]]
+        codes = dict(Account.objects.filter(id__in=report.balances).values_list('id', 'currency__code'))
+        changed = [(*balance, codes[pk]) for pk, balance in report.balances.items() if balance[1] != balance[2]]
         self.stdout.write(f'Остатки счетов, которые изменились (до → после): {len(changed)}')
-        for name, before, after in changed:
-            self.stdout.write(f'  {name}: {before:.2f} → {after:.2f}')
+        if changed:
+            self.stdout.write('  (сумма «до» может смешивать валюты, если на счёте были записи в другой валюте)')
+        for name, before, after, code in changed:
+            self.stdout.write(f'  {name}: {before:.2f} {code} → {after:.2f} {code}')
 
         self.stdout.write(f'Разобрать вручную: {len(report.manual)}')
         self.print_rows(report.manual_rows)
+
+        self.stdout.write(f'Проверьте: {len(report.doubtful)}')
+        for (_, reason), tx in zip(report.doubtful, report.doubtful_rows):
+            self.stdout.write(f'  {tx.id} · {tx.date} · {tx.account.name} · {tx.amount} {tx.account.currency.code} · {DOUBTS[reason]}')
 
     def print_rows(self, rows: list[Transaction]):
         for tx in rows:

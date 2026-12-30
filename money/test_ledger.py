@@ -9,7 +9,7 @@ from django.test import TestCase
 
 from .dedup import dedup_key
 from .ledger_migration import migrate
-from .models import BankExportFiles, BankSource, IncomeCategory, Transaction, Transfer
+from .models import BankExportFiles, BankSource, ExchangeRate, IncomeCategory, Transaction, Transfer
 from .testing import create_account, create_category, create_currency, create_transaction, create_user
 from .transfers import TransferError, link, mark, unlink
 
@@ -285,7 +285,7 @@ class LedgerMigrationTests(TestCase):
         self.assertEqual(dry_lines, real.getvalue().splitlines()[:-1])
         self.assertIn('ничего не сохранено', last)
         self.assertIn(f'{wrong_sign.id} · 2026-10-20 · usd · 65.00 USD · manual:sign', real.getvalue())
-        self.assertIn('usd: 100.00 → 165.00', real.getvalue())
+        self.assertIn('usd: 100.00 USD → 165.00 USD', real.getvalue())
         self.assertNotIn('kzt: ', real.getvalue())  # unchanged balances are not listed
 
     def test_rule_2_keeps_the_old_columns(self):
@@ -345,3 +345,92 @@ class LedgerMigrationTests(TestCase):
         call_command('migrate_ledger', stdout=out)
         self.assertIn('-101.00 AUD · manual:duplicate (совпадает с другой записью по старому ключу)', out.getvalue())
         self.assertIn('30.00 USD · manual:sign', out.getvalue())
+
+    def add_rates(self):
+        """1 USD = 1.5 AUD = 500 KZT."""
+        for currency, rate in ((self.aud_cur, '1.5'), (self.kzt_cur, '500')):
+            ExchangeRate.objects.create(source_currency=self.usd_cur, target_currency=currency, exchange_rate=Decimal(rate), date=DAY)
+
+    def test_rule_2_far_from_the_market_rate_is_doubtful(self):
+        self.add_rates()
+        self.old(self.usd, -150, self.aud_cur, Decimal('109'), self.usd_cur)  # 9% over the market
+        over = self.old(self.usd, -150, self.aud_cur, Decimal('111'), self.usd_cur)  # 11% over
+        absurd = self.old(self.usd, -150, self.aud_cur, Decimal('10'), self.usd_cur)
+        report = migrate()
+        self.assertEqual(report.doubtful, [(over.id, 'rate'), (absurd.id, 'rate')])
+        self.assertEqual(self.state(absurd), (Decimal('-10'), Decimal('-150'), self.aud_cur, 'done'))
+
+    def test_cross_currency_transfer_far_from_the_market_rate_is_doubtful(self):
+        self.add_rates()
+        fields = {'transaction_type': 'transfer', 'to_account': self.usd}
+        self.old(self.kzt, -50000, self.kzt_cur, Decimal('-100'), self.usd_cur, **fields)
+        created = self.old(self.kzt, -50000, self.kzt_cur, Decimal('-1000'), self.usd_cur, **fields)
+        linked = self.old(self.kzt, -50000, self.kzt_cur, Decimal('-7'), self.usd_cur, **fields)
+        self.old(self.usd, 7, self.usd_cur, Decimal('7'), self.usd_cur, transaction_type='income')
+        report = migrate()
+        self.assertEqual(report.doubtful, [(created.id, 'rate'), (linked.id, 'rate')])
+        self.assertEqual((report.created_legs, report.linked_incomes), (2, 1))
+        self.assertEqual(self.state(created), (Decimal('-50000'), None, None, 'done'))
+        self.assertTrue(Transaction.objects.filter(account=self.usd, amount=1000, legacy_state='done').exists())
+
+    def test_rule_2_transfer_is_listed_once_per_reason(self):
+        self.add_rates()
+        tx = self.old(self.usd, -150, self.aud_cur, Decimal('10'), self.usd_cur, transaction_type='transfer', to_account=self.aud)
+        self.old(self.aud, 151, self.aud_cur, Decimal('151'), self.aud_cur, transaction_type='income')
+        self.assertEqual(migrate().doubtful, [(tx.id, 'income'), (tx.id, 'rate')])
+
+    def test_without_a_rate_nothing_is_doubtful(self):
+        self.old(self.usd, -150, self.aud_cur, Decimal('1'), self.usd_cur)
+        self.old(self.kzt, -50000, self.kzt_cur, Decimal('-1'), self.usd_cur, transaction_type='transfer', to_account=self.usd)
+        self.assertEqual(migrate().doubtful, [])
+
+    def test_created_leg_next_to_a_similar_income_is_doubtful(self):
+        fields = {'transaction_type': 'transfer', 'to_account': self.kzt2}
+        similar = self.old(self.kzt, -1000, self.kzt_cur, Decimal('-2'), self.usd_cur, **fields)
+        self.old(self.kzt, -2000, self.kzt_cur, Decimal('-4'), self.usd_cur, **fields)  # its income is equal
+        self.old(self.kzt, -3000, self.kzt_cur, Decimal('-6'), self.usd_cur, **fields)  # its income is 6% less
+        self.old(self.kzt, -4000, self.kzt_cur, Decimal('-8'), self.usd_cur, **fields)  # its income is too late
+        for amount, days in ((970, 2), (2000, 2), (2820, 2), (3990, 6)):
+            self.old(self.kzt2, amount, self.kzt_cur, Decimal(amount), self.kzt_cur, on=DAY + timedelta(days=days), transaction_type='income')
+        report = migrate()
+        self.assertEqual(report.doubtful, [(similar.id, 'income')])
+        self.assertEqual((report.linked_incomes, report.created_legs), (1, 3))
+        self.assertEqual(self.state(similar), (Decimal('-1000'), None, None, 'done'))
+        self.assertEqual(Transaction.objects.get(amount=970).transaction_type, 'income')
+
+    def test_command_prints_the_doubtful_rows(self):
+        self.add_rates()
+        absurd = self.old(self.usd, -150, self.aud_cur, Decimal('10'), self.usd_cur)
+        similar = self.old(self.kzt, -1000, self.kzt_cur, Decimal('-2'), self.usd_cur, transaction_type='transfer', to_account=self.kzt2)
+        self.old(self.kzt2, 970, self.kzt_cur, Decimal('970'), self.kzt_cur, transaction_type='income')
+        for args in (['--dry-run'], []):
+            out = StringIO()
+            call_command('migrate_ledger', *args, stdout=out)
+            self.assertIn(
+                'Проверьте: 2\n'
+                f'  {absurd.id} · 2026-10-20 · usd · -10.00 USD · курс сильно отличается от рыночного\n'
+                f'  {similar.id} · 2026-10-20 · kzt · -1000.00 KZT · рядом есть похожий доход на счёте получателя\n',
+                out.getvalue())
+
+    def test_transfer_of_one_leg_remembers_its_destination(self):
+        fields = {'transaction_type': 'transfer'}
+        wrong_sign = self.old(self.aud, 30, self.aud_cur, Decimal('30'), self.aud_cur, to_account=self.usd, **fields)
+        to_itself = self.old(self.kzt, -1, self.kzt_cur, Decimal('-1'), self.kzt_cur, to_account=self.kzt, **fields)
+        unknown_amount = self.old(self.kzt, -2, self.kzt_cur, Decimal('-1'), self.usd_cur, to_account=self.aud, **fields)
+        nowhere = self.old(self.kzt, -3, self.kzt_cur, Decimal('-1'), self.usd_cur, **fields)
+        migrate()
+        notes = [Transaction.objects.get(pk=tx.pk).transfer.note for tx in (wrong_sign, to_itself, unknown_amount, nowhere)]
+        self.assertEqual(notes, ['на счёт usd', 'на счёт kzt', 'на счёт aud', ''])
+
+    def test_zero_row_gets_no_key(self):
+        zero = self.old(self.usd, 0, self.usd_cur, Decimal('0'), self.usd_cur, statement_import=self.statement)
+        self.assertEqual(migrate().keys, 0)
+        self.assertEqual((self.state(zero)[3], Transaction.objects.get(pk=zero.pk).dedup_key), ('manual:zero', None))
+
+    def test_transfer_to_another_user_stays_single(self):
+        theirs = create_account(create_user('other'), self.usd_cur, name='theirs')
+        tx = self.old(self.usd, -100, self.usd_cur, Decimal('-100'), self.usd_cur, transaction_type='transfer', to_account=theirs)
+        migrate()
+        transfer = Transaction.objects.get(pk=tx.pk).transfer
+        self.assertEqual((self.state(tx)[3], transfer.legs.count(), transfer.note), ('manual:transfer', 1, 'на счёт theirs'))
+        self.assertFalse(Transaction.objects.filter(account=theirs).exists())
