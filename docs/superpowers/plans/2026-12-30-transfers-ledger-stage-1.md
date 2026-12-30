@@ -373,6 +373,9 @@ def shown(self) -> tuple[Decimal, Currency]:
 - старый `unique_together` удаляется;
 - `legacy_state` получает `default='done'`: всё, что создано после переключения, уже в новой схеме;
 - `TransactionCashback.__str__` берёт код валюты из `transaction.account.currency`.
+- состояние `manual:duplicate` из Task 3 уходит целиком (ветки `IntegrityError`, точки сохранения, подпись в отчёте): его единственным источником был старый уникальный ключ;
+- ограничение `foreign_pair_both_or_neither`: `foreign_amount` и `foreign_currency` заполнены оба или пусты оба;
+- свойство `Transaction.amount_currency`: валюта счёта, а для записи в состоянии `manual:currency` старое поле `currency`. Через него читают `shown` и `spent()`, пока владелец не разобрал такие записи; уходит в Task 8.
 
 Фабрика `money/testing.py`:
 
@@ -390,7 +393,7 @@ def create_transaction(account, amount, on, *, transaction_type='expense', categ
 - `GET /review`: `amount` и `currency` из `tx.shown`; `select_related('account__currency', 'foreign_currency', 'category', 'suggestion')`.
 - `PlaceHistory`: в `purchases` кладутся `Coalesce('foreign_amount', 'amount')`, `Coalesce('foreign_currency_id', 'account__currency_id')`, `Coalesce('foreign_currency__code', 'account__currency__code')`; `_ranked` сравнивает с `tx.shown`.
 - `build_request`: сумма и валюта расхода из `tx.shown`; в `categorize_transactions_batch` `select_related('account__currency', 'foreign_currency')`.
-- Админка: `list_display = ('date', 'date_processing', 'transaction_type', 'category', 'income_category', 'amount', 'account', 'foreign_amount', 'foreign_currency', 'transfer', 'legacy_state', 'place', 'comment')`; в `list_filter` добавить `legacy_state`; старые поля в форме только для чтения (`readonly_fields`), `transfer` через `raw_id_fields`; действие «Разобрано вручную» ставит выбранным записям `legacy_state='done'`.
+- Админка: `list_display = ('date', 'date_processing', 'transaction_type', 'category', 'income_category', 'amount', 'account', 'foreign_amount', 'foreign_currency', 'transfer', 'legacy_state', 'place', 'comment')`; в `list_filter` добавить `legacy_state`; старые поля в форме только для чтения (`readonly_fields`), `transfer` через `raw_id_fields`; действие «Разобрано вручную» ставит `legacy_state='done'` только тем выбранным записям, у которых состояние начинается с `manual`.
 - `tranlist.html`: колонки `amount`, валюта счёта, `foreign_amount`, `foreign_currency`; колонки `original amount` и `exchange rate` уходят.
 - Комментарии «update() skips Transaction.save, which recomputes exchange rates» в `money/review.py:122` и `apply_category_rules.py:53` удаляются: пересчёта больше нет.
 
