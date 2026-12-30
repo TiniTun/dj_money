@@ -6,7 +6,7 @@ original_amount, original_currency, to_account) stay as they were: legacy_state 
 """
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import timedelta
 from decimal import Decimal
 from typing import NamedTuple
 
@@ -43,6 +43,7 @@ class Report:
     # Converted by the rules, but worth a look: (transaction id, 'rate' or 'income')
     doubtful: list[tuple[int, str]] = field(default_factory=list)
     doubtful_rows: list[Transaction] = field(default_factory=list)  # one for each item of `doubtful`
+    unchecked: int = 0  # comparisons with the market rate skipped because there is no rate for the date
 
 
 class Old(NamedTuple):
@@ -206,26 +207,23 @@ def _find_doubtful(rows: list[Transaction], pairs: list[Pair], report: Report) -
     codes = dict(Currency.objects.values_list('id', 'code'))
     book = RateBook(codes.values(), until=max(tx.date for tx in rows))
     doubts = set()  # a transfer converted by rule 2 can have a wrong rate twice
-    for tx in rows:
-        if tx.foreign_amount and _is_off_market(
-                book, tx.foreign_amount, codes[tx.foreign_currency_id], tx.amount, tx.account.currency.code, tx.date):
+    # (row, amount, its currency, the same money as the row has it in the other currency, that currency)
+    comparisons = [(tx, tx.foreign_amount, codes[tx.foreign_currency_id], tx.amount, tx.account.currency.code)
+                   for tx in rows if tx.foreign_amount]
+    comparisons += [(tx, -tx.amount, tx.account.currency.code, arrived, tx.to_account.currency.code)
+                    for tx, arrived, _ in pairs if tx.account.currency_id != tx.to_account.currency_id]
+    for tx, amount, code, actual, actual_code in comparisons:
+        market = book.convert(amount, code, actual_code, tx.date)
+        if market is None:
+            report.unchecked += 1
+        elif abs(actual - market) > RATE_TOLERANCE * abs(market):
             doubts.add((tx.id, 'rate'))
     for tx, arrived, created in pairs:
-        if _is_off_market(book, -tx.amount, tx.account.currency.code, arrived, tx.to_account.currency.code, tx.date):
-            doubts.add((tx.id, 'rate'))
         if created and any(0 < abs(income.amount - arrived) <= NEAR_INCOME * arrived for income in _incomes_near(tx)):
             doubts.add((tx.id, 'income'))
     report.doubtful = sorted(doubts)
     by_id = {tx.id: tx for tx in rows}
     report.doubtful_rows = [by_id[pk] for pk, _ in report.doubtful]
-
-
-def _is_off_market(book: RateBook, amount: Decimal, code: str, actual: Decimal, actual_code: str, on: date) -> bool:
-    """Whether `actual` is too far from `amount` at the market rate; without a rate there is nothing to compare."""
-    if code == actual_code:
-        return False
-    market = book.convert(amount, code, actual_code, on)
-    return market is not None and abs(actual - market) > RATE_TOLERANCE * abs(market)
 
 
 def _set_keys(report: Report) -> None:

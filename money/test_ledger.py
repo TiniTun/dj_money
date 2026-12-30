@@ -384,6 +384,17 @@ class LedgerMigrationTests(TestCase):
         self.old(self.kzt, -50000, self.kzt_cur, Decimal('-1'), self.usd_cur, transaction_type='transfer', to_account=self.usd)
         self.assertEqual(migrate().doubtful, [])
 
+    def test_comparisons_without_a_rate_are_counted(self):
+        self.old(self.usd, -150, self.aud_cur, Decimal('100'), self.usd_cur)
+        out = StringIO()
+        call_command('migrate_ledger', '--dry-run', stdout=out)
+        self.assertIn('Проверьте: 0\n  Не проверено по курсу: 1 (нет курса на дату)\n', out.getvalue())
+        report = migrate(dry_run=True)
+        self.assertEqual((report.unchecked, report.doubtful), (1, []))
+        self.add_rates()
+        report = migrate()
+        self.assertEqual((report.unchecked, report.doubtful), (0, []))
+
     def test_created_leg_next_to_a_similar_income_is_doubtful(self):
         fields = {'transaction_type': 'transfer', 'to_account': self.kzt2}
         similar = self.old(self.kzt, -1000, self.kzt_cur, Decimal('-2'), self.usd_cur, **fields)
@@ -408,6 +419,7 @@ class LedgerMigrationTests(TestCase):
             call_command('migrate_ledger', *args, stdout=out)
             self.assertIn(
                 'Проверьте: 2\n'
+                '  Не проверено по курсу: 0 (нет курса на дату)\n'
                 f'  {absurd.id} · 2026-10-20 · usd · -10.00 USD · курс сильно отличается от рыночного\n'
                 f'  {similar.id} · 2026-10-20 · kzt · -1000.00 KZT · рядом есть похожий доход на счёте получателя\n',
                 out.getvalue())

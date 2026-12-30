@@ -64,6 +64,7 @@ class Command(BaseCommand):
         self.print_rows(report.manual_rows)
 
         self.stdout.write(f'Проверьте: {len(report.doubtful)}')
+        self.stdout.write(f'  Не проверено по курсу: {report.unchecked} (нет курса на дату)')
         for (_, reason), tx in zip(report.doubtful, report.doubtful_rows):
             self.stdout.write(f'  {tx.id} · {tx.date} · {tx.account.name} · {tx.amount} {tx.account.currency.code} · {DOUBTS[reason]}')
 
