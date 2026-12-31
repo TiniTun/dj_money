@@ -133,6 +133,10 @@ class LedgerMigrationTests(TestCase):
         tx = Transaction.objects.get(pk=tx.pk)
         return tx.amount, tx.foreign_amount, tx.foreign_currency, tx.legacy_state
 
+    def test_amount_of_an_unmigrated_row_is_in_the_old_currency(self):
+        tx = self.old(self.usd, -100, self.aud_cur, Decimal('65'), self.usd_cur)
+        self.assertEqual(Transaction.objects.get(pk=tx.pk).amount_currency, self.aud_cur)
+
     def test_rule_1_keeps_the_amount(self):
         tx = self.old(self.kzt, -4500, self.kzt_cur, Decimal('-10'), self.usd_cur)
         report = migrate()

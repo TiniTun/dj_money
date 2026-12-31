@@ -199,9 +199,9 @@ class Transaction(models.Model):
     @property
     def amount_currency(self) -> Currency:
         """The currency `amount` is in."""
-        # Temporary: a row without a sum in the account currency keeps the old one. Goes away with the old
-        # columns once the owner has sorted these rows.
-        if self.legacy_state == 'manual:currency' and self.currency_id:
+        # Temporary: a row without a sum in the account currency, or not migrated yet, keeps the old one.
+        # Goes away with the old columns once the history is migrated and sorted.
+        if self.legacy_state in (None, 'manual:currency') and self.currency_id:
             return self.currency
         return self.account.currency
 

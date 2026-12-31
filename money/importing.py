@@ -25,6 +25,9 @@ class ImportResult:
 def import_rows(statement: BankExportFiles, header: dict, rows: list[dict]) -> ImportResult:
     """Loads the rows; a line that is already in the database is left alone."""
     user = statement.user
+    # Unmigrated rows have no dedup keys, so every line already loaded would be added again
+    if Transaction.objects.filter(user=user, legacy_state__isnull=True).exists():
+        raise ValueError('History is not migrated yet: run migrate_ledger first')
     header_account = None
     if header.get('account_number') and header['account_number'] != 'FROM_CSV':
         header_account = Account.objects.filter(
