@@ -1,5 +1,6 @@
 import json
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 from io import StringIO
 from unittest import mock
 
@@ -7,7 +8,7 @@ from django.conf import settings
 from django.core.management import call_command
 from django.test import TestCase
 
-from .models import BankExportFiles, BankSource, ExchangeRate, Transaction
+from .models import BankExportFiles, BankSource, ExchangeRate
 from .testing import create_account, create_category, create_currency, create_transaction, create_user
 
 TODAY = date(2026, 10, 21)  # Wednesday
@@ -69,13 +70,15 @@ class DashboardApiTests(TestCase):
 
     def test_summary_counts_unconverted(self):
         create_transaction(self.account, -450, TODAY)
-        create_transaction(self.account, -10, TODAY, currency=create_currency('EUR'))  # no EUR rate
+        eur = create_account(self.user, create_currency('EUR'), name='Euro')  # no EUR rate
+        create_transaction(eur, -10, TODAY)
         body = self.client.get('/api/dashboard/summary?currency=KZT').json()
         self.assertEqual((body['today'], body['unconverted']), (450, 1))
 
     def test_summary_unconverted_covers_the_week_that_starts_in_the_previous_month(self):
         # Friday: the week (Mon 2026-09-28 .. today) begins before the month does.
-        create_transaction(self.account, -10, date(2026, 9, 29), currency=create_currency('EUR'))  # no EUR rate
+        eur = create_account(self.user, create_currency('EUR'), name='Euro')  # no EUR rate
+        create_transaction(eur, -10, date(2026, 9, 29))
         with mock.patch('money.api.dashboard_today', return_value=date(2026, 10, 2)):
             body = self.client.get('/api/dashboard/summary?currency=KZT').json()
         self.assertEqual(body['unconverted'], 1)
@@ -126,21 +129,19 @@ class DashboardApiTests(TestCase):
         })
         self.assertEqual((second['title'], second['category'], second['amount']), ('', None, 1.5))
 
+    def test_recent_shows_the_merchant_amount_as_original(self):
+        create_transaction(self.account, -4500, TODAY, foreign_amount=Decimal('-15'), foreign_currency=self.aud)
+        item = self.client.get('/api/dashboard/transactions/recent?currency=AUD').json()['items'][0]
+        self.assertEqual((item['amount'], item['original_amount'], item['original_currency']), (15.0, 15.0, 'AUD'))
+
     def test_recent_title_falls_back_to_comment_and_unconverted_amount_is_null(self):
-        tx = create_transaction(self.account, -10, TODAY, currency=create_currency('EUR'), place='')
+        eur = create_account(self.user, create_currency('EUR'), name='Euro')  # no EUR rate
+        tx = create_transaction(eur, -10, TODAY, place='')
         tx.comment = 'Подарок'
         tx.save()
         item = self.client.get('/api/dashboard/transactions/recent').json()['items'][0]
         self.assertEqual((item['title'], item['amount'], item['original_amount'], item['original_currency']),
                          ('Подарок', None, 10.0, 'EUR'))
-
-    def test_recent_transaction_without_currency(self):
-        tx = create_transaction(self.account, -450, TODAY, place='Наличные')
-        Transaction.objects.filter(pk=tx.pk).update(currency=None)
-        response = self.client.get('/api/dashboard/transactions/recent')
-        self.assertEqual(response.status_code, 200)
-        item = response.json()['items'][0]
-        self.assertEqual((item['title'], item['amount'], item['original_currency']), ('Наличные', None, None))
 
     def test_status(self):
         create_transaction(self.account, -450, TODAY - timedelta(days=5))

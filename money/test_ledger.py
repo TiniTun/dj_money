@@ -8,8 +8,9 @@ from django.db.models import ProtectedError
 from django.test import TestCase
 
 from .dedup import dedup_key
+from .importing import import_rows
 from .ledger_migration import migrate
-from .models import BankExportFiles, BankSource, ExchangeRate, IncomeCategory, Transaction, Transfer
+from .models import Account, BankExportFiles, BankSource, ExchangeRate, IncomeCategory, Transaction, Transfer
 from .testing import create_account, create_category, create_currency, create_transaction, create_user
 from .transfers import TransferError, link, mark, unlink
 
@@ -33,6 +34,10 @@ class SchemaTests(LedgerTestCase):
         Transaction.objects.filter(pk__in=[first.pk, other.pk]).update(dedup_key='k')  # different accounts: allowed
         with self.assertRaises(IntegrityError), transaction.atomic():
             Transaction.objects.filter(pk=second.pk).update(dedup_key='k')
+
+    def test_half_of_the_foreign_pair_is_refused(self):
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            create_transaction(self.account, -10, DAY, foreign_currency=self.aud)
 
     def test_account_with_transactions_cannot_be_deleted(self):
         create_transaction(self.account, -10, DAY)
@@ -118,8 +123,8 @@ class LedgerMigrationTests(TestCase):
             user=self.user, source=BankSource.objects.create(name='Bank', code='bank'))
 
     def old(self, account, amount, currency, original_amount, original_currency, on=DAY, **fields):
-        """A row as the old code left it; bulk_create skips save(), which would recompute the amounts."""
-        values = {'transaction_type': 'expense', 'comment': '', **fields}
+        """A row as the old code left it, not migrated yet."""
+        values = {'transaction_type': 'expense', 'comment': '', 'legacy_state': None, **fields}
         return Transaction.objects.bulk_create([Transaction(
             user=account.user, account=account, date=on, date_processing=on, amount=amount, currency=currency,
             original_amount=original_amount, original_currency=original_currency, **values)])[0]
@@ -127,6 +132,10 @@ class LedgerMigrationTests(TestCase):
     def state(self, tx):
         tx = Transaction.objects.get(pk=tx.pk)
         return tx.amount, tx.foreign_amount, tx.foreign_currency, tx.legacy_state
+
+    def test_amount_of_an_unmigrated_row_is_in_the_old_currency(self):
+        tx = self.old(self.usd, -100, self.aud_cur, Decimal('65'), self.usd_cur)
+        self.assertEqual(Transaction.objects.get(pk=tx.pk).amount_currency, self.aud_cur)
 
     def test_rule_1_keeps_the_amount(self):
         tx = self.old(self.kzt, -4500, self.kzt_cur, Decimal('-10'), self.usd_cur)
@@ -186,7 +195,7 @@ class LedgerMigrationTests(TestCase):
         self.assertEqual((late.transaction_type, report.linked_incomes, report.created_legs), ('income', 1, 0))
 
     def test_one_income_is_linked_only_once(self):
-        for comment in ('first', 'second'):   # the old unique key forbids two equal rows
+        for comment in ('first', 'second'):
             self.old(self.kzt, -45000, self.kzt_cur, Decimal('-100'), self.usd_cur,
                      transaction_type='transfer', to_account=self.usd, comment=comment)
         self.old(self.usd, 100, self.usd_cur, Decimal('100'), self.usd_cur, transaction_type='income')
@@ -202,7 +211,6 @@ class LedgerMigrationTests(TestCase):
             self.assertEqual(Transaction.objects.get(pk=tx.pk).transfer.legs.count(), 1)
 
     def test_statement_rows_get_keys_and_twins_get_numbers(self):
-        # original_amount differs only to get past the old unique key; it is not part of the new one
         first = self.old(self.aud, -10, self.aud_cur, Decimal('-10'), self.aud_cur, statement_import=self.statement, comment='Shop')
         twin = self.old(self.aud, -10, self.aud_cur, Decimal('-10.01'), self.aud_cur, statement_import=self.statement, comment='Shop')
         by_hand = self.old(self.aud, -10, self.aud_cur, Decimal('-10.02'), self.aud_cur, comment='Shop')
@@ -288,35 +296,26 @@ class LedgerMigrationTests(TestCase):
         self.assertIn('usd: 100.00 USD → 165.00 USD', real.getvalue())
         self.assertNotIn('kzt: ', real.getvalue())  # unchanged balances are not listed
 
+    def test_importing_the_line_of_a_migrated_row_again_adds_nothing(self):
+        Account.objects.filter(pk=self.usd.pk).update(account_number='US01')
+        # An old import kept a purchase abroad in the merchant currency, the account amount beside it
+        abroad = {'comment': 'Shop abroad', 'statement_import': self.statement}
+        self.old(self.usd, -100, self.aud_cur, Decimal('-65'), self.usd_cur, **abroad)
+        self.old(self.usd, -7, self.usd_cur, Decimal('0'), self.usd_cur, comment='Shop', statement_import=self.statement)
+        migrate()
+        line = {'account_id': 'US01', 'real_date': DAY, 'trans_date': DAY, 'type': 'expense', 'place': ''}
+        result = import_rows(self.statement, {}, [
+            {**line, 'amount': Decimal('-65'), 'description': 'Shop abroad', 'currency': 'AUD-USD', 'rate': '0.65'},
+            {**line, 'amount': Decimal('-7'), 'description': 'Shop'},
+        ])
+        self.assertEqual((result.skipped, result.created, result.adopted, Transaction.objects.count()), (2, 0, 0, 2))
+
     def test_rule_2_keeps_the_old_columns(self):
         tx = self.old(self.usd, -100, self.aud_cur, Decimal('65'), self.usd_cur)
         migrate()
         tx.refresh_from_db()
         self.assertEqual((tx.amount, tx.currency, tx.original_amount, tx.original_currency),
                          (Decimal('-65'), self.aud_cur, Decimal('65'), self.usd_cur))
-
-    def test_rows_the_old_key_would_merge_are_left_for_the_owner(self):
-        first = self.old(self.usd, -100, self.aud_cur, Decimal('65'), self.usd_cur)
-        second = self.old(self.usd, -101, self.aud_cur, Decimal('65'), self.usd_cur)
-        report = migrate()
-        self.assertEqual(self.state(first), (Decimal('-65'), Decimal('-100'), self.aud_cur, 'done'))
-        self.assertEqual(self.state(second), (Decimal('-101'), None, None, 'manual:duplicate'))
-        self.assertEqual(report.manual, [(second.id, 'manual:duplicate')])
-        self.assertEqual(report.rules, {'rule2': 1, 'manual': 1})
-
-    def test_transfer_the_old_key_blocks_is_left_as_it_was(self):
-        out = self.old(self.aud, -100, self.usd_cur, Decimal('-150'), self.aud_cur, transaction_type='transfer', to_account=self.usd)
-        income = self.old(self.usd, 100, self.usd_cur, Decimal('100'), self.usd_cur, transaction_type='income')
-        # As a transfer the income would equal this row
-        blocker = self.old(self.usd, 100, self.usd_cur, Decimal('100'), self.usd_cur, transaction_type='transfer', to_account=self.aud)
-        report = migrate()
-        self.assertEqual(self.state(out), (Decimal('-100'), None, None, 'manual:duplicate'))
-        self.assertEqual(report.manual, [(out.id, 'manual:duplicate'), (blocker.id, 'manual:sign')])
-        for tx in (out, income, blocker):
-            tx.refresh_from_db()
-        self.assertEqual((out.transfer, income.transfer, income.transaction_type), (None, None, 'income'))
-        self.assertEqual(list(Transfer.objects.all()), [blocker.transfer])
-        self.assertEqual((report.transfers, report.linked_incomes, report.created_legs), (1, 0, 0))
 
     def test_transfer_through_rule_2_uses_the_old_values(self):
         out = self.old(self.usd, -100, self.aud_cur, Decimal('65'), self.usd_cur, transaction_type='transfer', to_account=self.aud)
@@ -332,19 +331,17 @@ class LedgerMigrationTests(TestCase):
     def test_rows_left_for_the_owner_get_no_key(self):
         unknown = self.old(self.usd, -100, self.aud_cur, Decimal('-30000'), self.kzt_cur, statement_import=self.statement)
         self.old(self.usd, -100, self.aud_cur, Decimal('65'), self.usd_cur, statement_import=self.statement)
-        duplicate = self.old(self.usd, -101, self.aud_cur, Decimal('65'), self.usd_cur, statement_import=self.statement)
         self.assertEqual(migrate().keys, 1)
-        for tx in (unknown, duplicate):
-            self.assertIsNone(Transaction.objects.get(pk=tx.pk).dedup_key)
+        self.assertIsNone(Transaction.objects.get(pk=unknown.pk).dedup_key)
 
     def test_command_prints_amounts_in_the_currency_they_are_in(self):
         self.old(self.usd, -100, self.aud_cur, Decimal('65'), self.usd_cur)
-        self.old(self.usd, -101, self.aud_cur, Decimal('65'), self.usd_cur)
         self.old(self.usd, 50, self.aud_cur, Decimal('30'), self.usd_cur)
+        self.old(self.usd, -70, self.aud_cur, Decimal('-30000'), self.kzt_cur)  # stays in the old currency
         out = StringIO()
         call_command('migrate_ledger', stdout=out)
-        self.assertIn('-101.00 AUD · manual:duplicate (совпадает с другой записью по старому ключу)', out.getvalue())
         self.assertIn('30.00 USD · manual:sign', out.getvalue())
+        self.assertIn('-70.00 AUD · manual:currency (нет суммы в валюте счёта)', out.getvalue())
 
     def add_rates(self):
         """1 USD = 1.5 AUD = 500 KZT."""

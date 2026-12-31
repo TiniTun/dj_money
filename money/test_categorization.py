@@ -1,5 +1,5 @@
 import json
-from datetime import date, timedelta
+from datetime import date
 from types import SimpleNamespace
 from unittest import mock
 
@@ -47,10 +47,7 @@ class CategorizationTestCase(TestCase):
 
     def spend(self, amount=-10, place='Kiosk', category=None, user=None, **kwargs):
         account = create_account(user, self.aud) if user else self.account
-        tx = create_transaction(account, amount, TODAY, place=place, category=category, **kwargs)
-        # The place is not in the unique key of transactions, so equal amounts need different dates here
-        Transaction.objects.filter(pk=tx.pk).update(date_processing=TODAY - timedelta(days=tx.pk))
-        return tx
+        return create_transaction(account, amount, TODAY, place=place, category=category, **kwargs)
 
     def run_batch(self, *txs):
         return categorize_transactions_batch.apply(args=[self.user.id, [tx.id for tx in txs]])
@@ -72,7 +69,7 @@ class RequestTests(CategorizationTestCase):
         self.spend(-12, SHOP, self.cafe)
         self.spend(-18, SHOP, self.cafe)
         self.spend(-300, SHOP, self.home)
-        self.spend(-7, 'FURNITURE WORLD SHELBYVILLE', self.home, currency=create_currency('KZT'))
+        self.spend(-7, 'FURNITURE WORLD SHELBYVILLE', self.home, foreign_amount=-7, foreign_currency=create_currency('KZT'))
         tx = self.spend(-15, SHOP)
         self.assertEqual(build_request(self.user, [tx]).text, (
             f'<expense n="1" merchant="{SHOP}" amount="15.00 AUD" date="2026-10-21">\n'
@@ -149,13 +146,6 @@ class BatchTests(CategorizationTestCase):
             [(unsure.id, self.home.id, 'low', 'pending', 'test-model', log.id),
              (sure.id, self.cafe.id, 'high', 'applied', 'test-model', log.id)],
         )
-
-    def test_answer_does_not_recompute_the_exchange_rate(self):
-        tx = self.spend()
-        Transaction.objects.filter(pk=tx.pk).update(exchange_rate='1.2345')
-        self.create.return_value = answer((1, self.cafe.id, 'high'))
-        self.run_batch(tx)
-        self.assertEqual(str(Transaction.objects.get(pk=tx.pk).exchange_rate), '1.2345')
 
     def test_owners_choice_made_while_claude_was_thinking_stays(self):
         tx = self.spend()

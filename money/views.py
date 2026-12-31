@@ -34,7 +34,7 @@ class TransactionView(LoginRequiredMixin, generic.ListView):
 
     def get_queryset(self):
         """Return the last five published questions."""
-        return Transaction.objects.order_by('-date')[:10]
+        return Transaction.objects.select_related('account__currency', 'currency').order_by('-date')[:10]
 
 def index(request):
     return render(request, 'money/index.html')

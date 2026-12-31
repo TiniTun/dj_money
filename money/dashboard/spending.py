@@ -33,15 +33,15 @@ def spending_transactions(user: User, tree: CategoryTree) -> QuerySet[Transactio
     return (
         Transaction.objects.filter(user=user, transaction_type='expense')
         .exclude(category_id__in=tree.excluded_ids())
-        .select_related('currency', 'category')
+        .select_related('account__currency', 'currency', 'foreign_currency', 'category')
     )
 
 
 def spent(tx: Transaction, currency: str, book: RateBook) -> Decimal | None:
-    """The size of a spending in the target currency; None if it cannot be counted."""
-    if not tx.amount or tx.currency is None:
+    """A spending in the target currency, negative for a refund; None if it cannot be counted."""
+    if tx.amount == 0:
         return None
-    return book.convert(abs(tx.amount), tx.currency.code, currency, tx.date)
+    return book.convert(-tx.amount, tx.amount_currency.code, currency, tx.date)
 
 
 def total_for(transactions: QuerySet[Transaction], period: Period, currency: str, book: RateBook) -> Total:

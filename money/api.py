@@ -102,14 +102,15 @@ def recent_transactions(request, currency: str = settings.DASHBOARD_DEFAULT_CURR
     items = []
     for tx in recent(transactions, today):
         converted = spent(tx, currency, book)
+        shown_amount, shown_currency = tx.shown
         items.append(RecentTransactionOut(
             id=tx.id,
             date=tx.date,
             title=tx.place or tx.comment,
             category=tx.category.name if tx.category else None,
             amount=None if converted is None else money(converted),
-            original_amount=money(abs(tx.amount)),
-            original_currency=tx.currency.code if tx.currency else None,
+            original_amount=money(abs(shown_amount)),
+            original_currency=shown_currency.code,
         ))
     return {'currency': currency, 'items': items}
 
@@ -132,7 +133,8 @@ def status(request):
 def review(request, tab: Literal['pending', 'applied'] = 'pending', after: int | None = None):
     """One tab, newest first; `after` is the last expense of the previous page, still in the tab or not."""
     pending, applied = queue(request.user), awaiting_check(request.user)
-    page = (applied if tab == 'applied' else pending).select_related('account', 'currency', 'category', 'suggestion')
+    page = (applied if tab == 'applied' else pending).select_related(
+        'account__currency', 'currency', 'foreign_currency', 'category', 'suggestion')
     if after is not None:
         last = get_object_or_404(expenses(request.user), pk=after)
         page = page.filter(Q(date__lt=last.date) | Q(date=last.date, id__lt=last.id))
@@ -149,8 +151,8 @@ def review(request, tab: Literal['pending', 'applied'] = 'pending', after: int |
             date=tx.date,
             title=tx.place or tx.comment,
             account=tx.account.name,
-            amount=money(abs(tx.amount)),
-            currency=tx.currency.code if tx.currency else None,
+            amount=money(abs(tx.shown[0])),
+            currency=tx.shown[1].code,
             hints=[{'id': category.id, 'name': category.name} for category in history.hints(tx)],
             can_remember=can_remember(tx),
             mixed=history.is_mixed(tx.place),

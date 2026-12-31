@@ -6,6 +6,7 @@ from collections import defaultdict
 from django.contrib.auth.models import User
 from django.db import transaction as db_transaction
 from django.db.models import Case, F, QuerySet, Value, When
+from django.db.models.functions import Coalesce
 from django.utils import timezone
 
 from money.models import CategorySuggestion, ExpenseCategory, PlaceCategoryMapping, Transaction
@@ -60,7 +61,12 @@ class PlaceHistory:
             expenses(user).filter(category__in=self.categories).exclude(place__isnull=True).exclude(place='')
             .exclude(pk__in=awaiting_check(user)).order_by('date', 'id')
         )
-        for place, *purchase in rows.values_list('place', 'category_id', 'amount', 'currency_id', 'currency__code'):
+        # The amount and currency as Transaction.shown gives them
+        for place, *purchase in rows.values_list(
+            'place', 'category_id', Coalesce('foreign_amount', 'amount'),
+            Coalesce('foreign_currency_id', 'account__currency_id'),
+            Coalesce('foreign_currency__code', 'account__currency__code'),
+        ):
             self.purchases[place.lower()].append(purchase)
             self.names.setdefault(place.lower(), place)
         self.words = {place: place_words(name) for place, name in self.names.items()}
@@ -82,11 +88,12 @@ class PlaceHistory:
     def _ranked(self, places: dict[str, float], tx: Transaction) -> list[int]:
         """Category ids by how close the past purchases are to this one: in the place and in the amount."""
         scores = defaultdict(float)
+        shown_amount, shown_currency = tx.shown
         for place, similarity in places.items():
             for category_id, amount, currency_id, _ in self.purchases[place]:
                 closeness = OTHER_CURRENCY_WEIGHT
-                if currency_id == tx.currency_id and amount and tx.amount:
-                    closeness = math.exp(-abs(math.log(abs(tx.amount / amount))))
+                if currency_id == shown_currency.id and amount and shown_amount:
+                    closeness = math.exp(-abs(math.log(abs(shown_amount / amount))))
                 scores[category_id] += similarity * closeness
         return sorted(scores, key=lambda category_id: (-scores[category_id], category_id))
 
@@ -118,7 +125,6 @@ class PlaceHistory:
 @db_transaction.atomic
 def choose(user: User, tx: Transaction, category: ExpenseCategory, remember: bool) -> list[int]:
     """Sets the owner's category, over any earlier one. Returns the expenses that got it."""
-    # update() skips Transaction.save, which recomputes exchange rates
     expenses(user).filter(pk=tx.pk).update(category=category)
     updated = [tx.pk]
     if remember:

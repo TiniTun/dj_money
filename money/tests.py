@@ -4,12 +4,14 @@ from io import StringIO
 from unittest import mock
 
 import requests
-from django.contrib.auth.models import User
+from django.contrib import admin
 from django.core.management import call_command
 from django.test import TestCase
+from django.urls import reverse
 
+from .admin import TransactionAdmin
 from .forms import DateCurrencyExchangeForm
-from .models import Account, AccountType, Currency, ExchangeRate, PlaceCategoryMapping, Transaction
+from .models import Currency, ExchangeRate, PlaceCategoryMapping, Transaction, Transfer
 from .tasks import update_exchange_rates_daily, upload_exchange_rates_task
 from .testing import create_account, create_category, create_currency, create_transaction, create_user
 from .utils import frankfurter_api
@@ -127,50 +129,6 @@ class ExchangeRateTaskTests(TestCase):
         retry.assert_not_called()
 
 
-class TransactionExchangeRateTests(TestCase):
-    def setUp(self):
-        self.usd = Currency.objects.create(code='USD', name='US Dollar')
-        self.kzt = Currency.objects.create(code='KZT', name='Tenge')
-        self.user = User.objects.create(username='u')
-        self.account = Account.objects.create(
-            user=self.user, name='Kaspi', account_type=AccountType.objects.create(name='card'),
-            currency=self.kzt, balance=0,
-        )
-
-    def create_transaction(self, on_date):
-        return Transaction.objects.create(
-            user=self.user, transaction_type='expense', amount=Decimal('4500'),
-            currency=self.kzt, original_currency=self.usd, date=on_date, date_processing=on_date,
-            account=self.account,
-        )
-
-    def test_weekend_transaction_uses_last_published_rate(self):
-        ExchangeRate.objects.create(source_currency=self.usd, target_currency=self.kzt, exchange_rate=440, date=date(2026, 10, 15))
-        ExchangeRate.objects.create(source_currency=self.usd, target_currency=self.kzt, exchange_rate=450, date=date(2026, 10, 16))
-        ExchangeRate.objects.create(source_currency=self.usd, target_currency=self.kzt, exchange_rate=460, date=date(2026, 10, 19))
-
-        tx = self.create_transaction(date(2026, 10, 18))  # Sunday
-
-        self.assertEqual(Decimal(tx.exchange_rate), Decimal('450'))
-        self.assertEqual(Decimal(tx.original_amount), Decimal('10'))
-
-    def test_stale_rate_is_used_but_logged(self):
-        ExchangeRate.objects.create(source_currency=self.usd, target_currency=self.kzt, exchange_rate=450, date=date(2026, 9, 1))
-
-        with self.assertLogs('money.models', 'WARNING') as logs:
-            tx = self.create_transaction('2026-10-18')  # imports pass dates as strings
-
-        self.assertEqual(Decimal(tx.exchange_rate), Decimal('450'))
-        self.assertIn('stale', logs.output[0])
-
-    def test_missing_rate_is_logged(self):
-        with self.assertLogs('money.models', 'WARNING') as logs:
-            tx = self.create_transaction(date(2026, 10, 18))
-
-        self.assertEqual(Decimal(tx.exchange_rate), Decimal('1'))
-        self.assertIn('No exchange rate', logs.output[0])
-
-
 class DateCurrencyExchangeFormTests(TestCase):
     def setUp(self):
         Currency.objects.create(code='KZT', name='Tenge')
@@ -193,6 +151,106 @@ class DateCurrencyExchangeFormTests(TestCase):
         self.assertIn('extra_currency', form.errors)
 
 
+class MarkSortedAdminActionTests(TestCase):
+    def setUp(self):
+        self.account = create_account(create_user(), create_currency('AUD'))
+        self.model_admin = TransactionAdmin(Transaction, admin.site)
+
+    def mark_all(self, *states):
+        rows = [create_transaction(self.account, -n, date(2026, 10, 20)) for n in range(1, len(states) + 1)]
+        for tx, state in zip(rows, states):
+            Transaction.objects.filter(pk=tx.pk).update(legacy_state=state)
+        with mock.patch.object(self.model_admin, 'message_user') as message_user:
+            self.model_admin.mark_sorted(None, Transaction.objects.all())
+        return [Transaction.objects.get(pk=tx.pk).legacy_state for tx in rows], message_user
+
+    def test_only_rows_with_a_right_amount_are_marked(self):
+        states, message_user = self.mark_all(
+            'manual:sign', 'manual:transfer', 'manual:currency', 'manual:zero', None, 'done')
+
+        self.assertEqual(states, ['done', 'done', 'manual:currency', 'manual:zero', None, 'done'])
+        message_user.assert_called_once_with(
+            None,
+            'Отмечено разобранными записей: 2. Пропущено: 2 — их закрывают в форме записи, '
+            'после исправления суммы.',
+        )
+
+    def test_nothing_is_said_about_skipped_rows_when_there_are_none(self):
+        _, message_user = self.mark_all('manual:sign')
+
+        message_user.assert_called_once_with(None, 'Отмечено разобранными записей: 1')
+
+
+class TransactionAdminTests(TestCase):
+    def setUp(self):
+        self.user = create_user()
+        self.account = create_account(self.user, create_currency('AUD'))
+        self.model_admin = TransactionAdmin(Transaction, admin.site)
+
+    def save(self, tx, change=False):
+        self.model_admin.save_model(None, tx, None, change)
+        tx.refresh_from_db()
+        return tx
+
+    def new_row(self, transaction_type):
+        return Transaction(
+            user=self.user, account=self.account, transaction_type=transaction_type, amount=-10,
+            currency=None, original_currency=None, date=date(2026, 10, 20), date_processing=date(2026, 10, 20),
+        )
+
+    def test_a_transfer_entered_by_hand_gets_a_transfer(self):
+        tx = self.save(self.new_row('transfer'))
+
+        self.assertIsNotNone(tx.transfer_id)
+        self.assertEqual(Transfer.objects.count(), 1)
+
+    def test_editing_a_linked_row_keeps_its_transfer(self):
+        tx = self.save(self.new_row('transfer'))
+        first = tx.transfer_id
+        tx.comment = 'edited'
+
+        self.assertEqual(self.save(tx, change=True).transfer_id, first)
+        self.assertEqual(Transfer.objects.count(), 1)
+
+    def test_an_expense_gets_no_transfer(self):
+        self.assertIsNone(self.save(self.new_row('expense')).transfer_id)
+        self.assertEqual(Transfer.objects.count(), 0)
+
+    def test_a_row_not_migrated_yet_is_left_to_the_migration(self):
+        row = self.new_row('transfer')
+        row.legacy_state = None
+
+        self.assertIsNone(self.save(row).transfer_id)
+
+    def test_the_list_shows_the_currency_of_the_amount_without_a_query_per_row(self):
+        tenge = create_currency('KZT')
+        create_transaction(self.account, -1, date(2026, 10, 20))
+        unsorted = create_transaction(self.account, -2, date(2026, 10, 20))
+        Transaction.objects.filter(pk=unsorted.pk).update(legacy_state='manual:currency', currency=tenge)
+
+        rows = Transaction.objects.select_related(*self.model_admin.list_select_related).order_by('amount')
+        with self.assertNumQueries(1):
+            codes = [self.model_admin.amount_currency_code(tx) for tx in rows]
+
+        self.assertEqual(codes, ['KZT', 'AUD'])
+        self.assertIn('amount_currency_code', self.model_admin.list_display)
+
+
+class TransactionListPageTests(TestCase):
+    def test_the_currency_cell_is_the_currency_of_the_amount(self):
+        user = create_user()
+        account = create_account(user, create_currency('AUD'))
+        unsorted = create_transaction(account, -2, date(2026, 10, 20))
+        Transaction.objects.filter(pk=unsorted.pk).update(
+            legacy_state='manual:currency', currency=create_currency('KZT'))
+        self.client.force_login(user)
+
+        response = self.client.get(reverse('money:transactions'))
+
+        self.assertContains(response, '<td>KZT</td>', html=True)
+        self.assertNotContains(response, '<td>AUD</td>', html=True)
+
+
 class ApplyCategoryRulesCommandTests(TestCase):
     def setUp(self):
         self.user = create_user()
@@ -203,11 +261,9 @@ class ApplyCategoryRulesCommandTests(TestCase):
         PlaceCategoryMapping.objects.create(user=self.user, place_keyword='Woolworths', category=self.shops)
 
     def expense(self, place, category=None, transaction_type='expense'):
-        # place is not part of the transaction's unique key, so each one needs its own amount
         amount = -10 - Transaction.objects.count()
         return create_transaction(self.account, amount, date(2026, 10, 20), place=place, category=category,
-                                  transaction_type=transaction_type,
-                                  to_account=self.account if transaction_type == 'transfer' else None)
+                                  transaction_type=transaction_type)
 
     def run_command(self, *args):
         out = StringIO()

@@ -60,7 +60,6 @@ def _attach(transfer: Transfer, *legs: Transaction) -> None:
 
 
 def _write(tx: Transaction, **values) -> None:
-    # Not tx.save(): the old save() demands to_account for a transfer and recomputes the exchange rate
     Transaction.objects.filter(pk=tx.pk).update(**values)
     for name, value in values.items():
         setattr(tx, name, value)

@@ -373,6 +373,9 @@ def shown(self) -> tuple[Decimal, Currency]:
 - старый `unique_together` удаляется;
 - `legacy_state` получает `default='done'`: всё, что создано после переключения, уже в новой схеме;
 - `TransactionCashback.__str__` берёт код валюты из `transaction.account.currency`.
+- состояние `manual:duplicate` из Task 3 уходит целиком (ветки `IntegrityError`, точки сохранения, подпись в отчёте): его единственным источником был старый уникальный ключ;
+- ограничение `foreign_pair_both_or_neither`: `foreign_amount` и `foreign_currency` заполнены оба или пусты оба;
+- свойство `Transaction.amount_currency`: валюта счёта, а для записи в состоянии `manual:currency` старое поле `currency`. Через него читают `shown` и `spent()`, пока владелец не разобрал такие записи; уходит в Task 8.
 
 Фабрика `money/testing.py`:
 
@@ -390,7 +393,7 @@ def create_transaction(account, amount, on, *, transaction_type='expense', categ
 - `GET /review`: `amount` и `currency` из `tx.shown`; `select_related('account__currency', 'foreign_currency', 'category', 'suggestion')`.
 - `PlaceHistory`: в `purchases` кладутся `Coalesce('foreign_amount', 'amount')`, `Coalesce('foreign_currency_id', 'account__currency_id')`, `Coalesce('foreign_currency__code', 'account__currency__code')`; `_ranked` сравнивает с `tx.shown`.
 - `build_request`: сумма и валюта расхода из `tx.shown`; в `categorize_transactions_batch` `select_related('account__currency', 'foreign_currency')`.
-- Админка: `list_display = ('date', 'date_processing', 'transaction_type', 'category', 'income_category', 'amount', 'account', 'foreign_amount', 'foreign_currency', 'transfer', 'legacy_state', 'place', 'comment')`; в `list_filter` добавить `legacy_state`; старые поля в форме только для чтения (`readonly_fields`), `transfer` через `raw_id_fields`; действие «Разобрано вручную» ставит выбранным записям `legacy_state='done'`.
+- Админка: `list_display = ('date', 'date_processing', 'transaction_type', 'category', 'income_category', 'amount', 'account', 'foreign_amount', 'foreign_currency', 'transfer', 'legacy_state', 'place', 'comment')`; в `list_filter` добавить `legacy_state`; старые поля в форме только для чтения (`readonly_fields`), `transfer` через `raw_id_fields`; действие «Разобрано вручную» ставит `legacy_state='done'` только тем выбранным записям, у которых состояние начинается с `manual`.
 - `tranlist.html`: колонки `amount`, валюта счёта, `foreign_amount`, `foreign_currency`; колонки `original amount` и `exchange rate` уходят.
 - Комментарии «update() skips Transaction.save, which recomputes exchange rates» в `money/review.py:122` и `apply_category_rules.py:53` удаляются: пересчёта больше нет.
 
@@ -476,11 +479,11 @@ def foreign_part(amount: Decimal, pair: str | None, rate, account_currency: Curr
 2. `amount = Decimal(str(row['amount']))`, `date = real_date`, `date_processing = trans_date or real_date`, `comment = description`.
 3. Ключ: `dedup_key(date_processing, date, amount, description, nth)`, где `nth` считает одинаковые строки этого файла по счёту.
 4. Запись с таким ключом на счёте есть: `skipped += 1`, в `errors` ничего не пишется (повторная загрузка это не ошибка).
-5. Иначе на счёте ровно одна запись без ключа с тем же `amount` и `date_processing` в пределах `ADOPT_WINDOW`: ей ставятся `dedup_key` и `statement_import`, `adopted += 1`. Кандидатов два и больше: запись создаётся новой.
+5. Иначе на счёте ровно одна запись без ключа в состоянии `done` с тем же `amount` и `date_processing` в пределах `ADOPT_WINDOW`: ей ставятся `dedup_key` и `statement_import`, `adopted += 1`. Кандидатов два и больше: запись создаётся новой.
 6. Иначе создаётся запись: тип из `row['type']`; `foreign_*` из `foreign_part`; категория по `_find_category_for_place` только для расхода.
-7. Тип `transfer`: `mark(tx, note=f'на счёт {row["to_account"]}')`. Встречная запись появится в этапе 2.
+7. Тип `transfer` у новой записи: `mark(tx, note=…)`, заметка `на счёт X` при минусе и `со счёта X` при плюсе. Усыновлённая запись сохраняет тип, который ей дал владелец. Встречная запись появится в этапе 2.
 
-`foreign_part` повторяет прежнюю арифметику BCC на `Decimal`. `pair` это строка `'X-Y'` (X валюта магазина). Возвращает `(None, None)`, если `pair` пуст, X равна валюте счёта, валюты X нет в `Currency`, `rate` не число или ноль, либо ни X, ни Y не USD. Иначе при Y = USD сумма магазина равна `amount / rate`, при X = USD равна `amount * rate`; округление до 2 знаков, знак как у `amount`.
+`foreign_part` повторяет прежнюю арифметику BCC на `Decimal`. `pair` это строка `'X-Y'` (X валюта магазина). Возвращает `(None, None)`, если `pair` пуст, Y не равна валюте счёта, X равна валюте счёта, валюты X нет в `Currency`, `rate` не число или ноль, либо ни X, ни Y не USD. Иначе при Y = USD сумма магазина равна `amount / rate`, при X = USD равна `amount * rate`; округление до 2 знаков, знак как у `amount`.
 
 `process_statement_import` оставляет себе S3, выбор парсера, статус и заметку; цикл заменяется вызовом `import_rows` в `db_transaction.atomic()`. Заметка: `New transactions: {created}. Matched to existing: {adopted}. Skipped duplicates: {skipped}.` и ошибки ниже. `print(transactions_data)` на строке 155 удаляется: это суммы и места в логах. Подстановки валюты USD, курса 1.55 и KZT для переводов удаляются.
 
@@ -566,14 +569,17 @@ def test_category_rule_applies_to_expenses_only(self):
 
 Действия на проде, в одно окно. Веб и воркеры в это время остановлены, иначе код на новых полях прочитает неперенесённые суммы.
 
+- [ ] До выката, на копии базы из свежего дампа (не на проде): `migrate`, `migrate_ledger`, затем повторная загрузка старых выписок каждого банка. Каждая новая запись должна быть строкой-близнецом (в файле строка дважды, в базе один раз: вторую отсекал старый уникальный ключ) или строкой, которой в базе нет совсем. Если удваиваются записи, которые в базе есть, к выкату не переходить: ключи истории и импорта расходятся.
 - [ ] PR в `main`, слияние.
-- [ ] На Pi: остановить `web` и воркеры Celery; `deploy/pi/backup.sh`; обновить образ; `migrate`.
-- [ ] `migrate_ledger --dry-run`: отчёт совпадает с принятым в Task 4. Допустимые отличия: новые записи за прошедшие дни и записи, которые в Task 4 были `manual:duplicate`, а теперь переносятся по правилам.
-- [ ] `migrate_ledger`.
-- [ ] Запустить сервисы. Проверить дашборд за текущий месяц и загрузить одну свежую выписку дважды: второй раз `New transactions: 0`.
-- [ ] Откат, если что-то не так: остановить сервисы, восстановить дамп, вернуть прежний образ.
+- [ ] На Pi: остановить `web` и воркеры Celery (`worker`, `beat`). Команду выката из README целиком не запускать: она поднимает сервисы сразу после `migrate`, до переноса истории.
+- [ ] `deploy/pi/backup.sh`, затем скопировать дамп под отдельным именем: скрипт называет файл по дате, и следующий запуск в тот же день его перезапишет.
+- [ ] Пометить текущий образ отдельной меткой (`docker tag`), чтобы откат не требовал пересборки; обновить код, собрать образ; `run --rm -T web python manage.py migrate --noinput`.
+- [ ] `run --rm -T web python manage.py migrate_ledger --dry-run` (`exec` не работает, пока `web` остановлен): отчёт совпадает с принятым в Task 4. Допустимые отличия: новые записи за прошедшие дни. Записей `manual:duplicate` в принятом отчёте не было.
+- [ ] `run --rm -T web python manage.py migrate_ledger`.
+- [ ] Запустить сервисы (`up -d`, `restart caddy`). Проверить дашборд за текущий месяц и загрузить одну свежую выписку дважды: второй раз `New transactions: 0`.
+- [ ] Откат, если что-то не так: остановить сервисы, восстановить дамп, вернуть образ с отдельной меткой. Миграцию `0035` назад не откатывать: после появления строк-близнецов старый уникальный ключ не восстановится.
 
-После выката владелец разбирает список: фильтр `legacy_state` в админке записей, правка `amount` (в валюте счёта) и при необходимости `foreign_*`, затем действие «Разобрано вручную». Перевод из одной записи это допустимое состояние «в пути»: его можно отметить разобранным как есть, пару он получит на вкладке «Переводы» в этапе 3. Когда список разобран, `migrate_ledger` запускается ещё раз: исправленные записи из выписок получают ключ дедупликации, остальное она не трогает.
+После выката владелец разбирает список: фильтр `legacy_state` в админке записей, правка `amount` (в валюте счёта) и при необходимости `foreign_*`, затем действие «Разобрано вручную». Действие закрывает только записи `manual:sign` и `manual:transfer`; записи `manual:currency` и `manual:zero` оно пропускает, их закрывают в форме записи: исправить сумму и поставить состояние `done`. Перевод, введённый руками в админке, сразу становится переводом «в пути»; вторую запись того же перевода добавляют с тем же номером перевода. Перевод из одной записи это допустимое состояние «в пути»: его можно отметить разобранным как есть, пару он получит на вкладке «Переводы» в этапе 3. Пока список не разобран, старые выписки повторно не загружаются: у неразобранной записи из выписки нет ключа, импорт её не узнает и создаст дубль. Когда список разобран, `migrate_ledger` запускается ещё раз: исправленные записи из выписок получают ключ дедупликации, остальное она не трогает.
 
 ---
 

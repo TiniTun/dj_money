@@ -8,12 +8,13 @@ import os
 from celery import shared_task
 from django.conf import settings
 from django.utils import timezone
-from django.db import transaction as db_transaction, IntegrityError
-from django.db.models.functions import Length
+from django.db import transaction as db_transaction
 
 from datetime import date, datetime, timedelta
-from .models import Transaction, BankExportFiles, Account, User, Currency, GptLog, PlaceCategoryMapping, BankSource
+from .models import BankExportFiles, User, GptLog, BankSource
 from .categorization import UnusableAnswer, ask, build_request, save_answers, waiting
+# _find_category_for_place is imported from here by the apply_category_rules command and the tests
+from .importing import _find_category_for_place, import_rows  # noqa: F401
 from .parsers.bcc_parser import BccStatementParser
 from .parsers.ff_parser import FFStatementParser
 from .parsers.commbank_parser import CommbankStatementParser
@@ -85,37 +86,6 @@ def upload_files(self, user_id, filename, bucket_name, signed_url=None, file_pat
         if path_to_process and os.path.exists(path_to_process):
             os.remove(path_to_process)
 
-def _find_category_for_place(place, user):
-    """
-    Finds a pre-defined category for a given place based on user's mapping rules.
-    The most specific rule decides. If it is marked "ask Claude", there is no category yet.
-    """
-    if not place:
-        return None
-
-    # 1. Check for an exact match first (more specific)
-    exact_match = PlaceCategoryMapping.objects.filter(
-        user=user,
-        place_keyword__iexact=place,
-        match_type=PlaceCategoryMapping.MatchType.EXACT
-    ).first()
-    if exact_match:
-        return None if exact_match.ask_claude else exact_match.category
-
-    # 2. Check for 'contains' matches
-    # Longer keywords are more specific, so they win over broad ones like "CAFE"
-    contains_rules = PlaceCategoryMapping.objects.filter(
-        user=user,
-        match_type=PlaceCategoryMapping.MatchType.CONTAINS
-    ).order_by(Length('place_keyword').desc(), 'id')
-    for rule in contains_rules:
-        # Case-insensitive check
-        if rule.place_keyword.lower() in place.lower():
-            return None if rule.ask_claude else rule.category
-
-    return None
-
-
 @shared_task(bind=True, max_retries=3, default_retry_delay=60) # bind=True для доступа к self (для retry)
 def process_statement_import(self, bucket_name, object_key):
     try:
@@ -143,120 +113,14 @@ def process_statement_import(self, bucket_name, object_key):
         errors = parsed_data.get('errors', [])
 
         with db_transaction.atomic():
-  
-            user = bank_statement.user
+            result = import_rows(bank_statement, header, transactions_data)
+        errors += result.errors
 
-            bank_account_from_header = None
-            if header.get('account_number') and header['account_number'] != 'FROM_CSV':
-                bank_account_from_header = Account.objects.filter(user = user, currency__code = header.get('currency'), account_number__startswith = header['account_number']).first()
-            
-            created_count = 0
-            skipped_count = 0
-            print(transactions_data)
-            for i, tx_data in enumerate(transactions_data):
-                amount = 0
-                original_amount = float(tx_data['amount'])
-
-                # 1. Определяем счет для текущей транзакции
-                transaction_account = None
-                if tx_data.get('account_id'):
-                    # Для CSV-парсеров, где счет указан в каждой строке
-                    transaction_account = Account.objects.filter(user = user, account_number__startswith = tx_data['account_id']).first()
-                else:
-                    # Для остальных используем счет из заголовка
-                    transaction_account = bank_account_from_header
-
-                if not transaction_account:
-                    errors.append(f"Could not find account for transaction: {tx_data}. Skipping.")
-                    skipped_count += 1
-                    continue
-
-                # 2. Определяем валюты
-                currency = transaction_account.currency
-                original_currency =  Currency.objects.filter(code = 'USD').first() # Deffault USD
-
-                if tx_data.get('currency') and isinstance(tx_data['currency'], str):
-                    # Для парсеров, которые предоставляют информацию о конвертации (например, BCC)
-                    curr_codes = tx_data['currency'].split('-')
-                    if len(curr_codes) == 2:
-                        currency = Currency.objects.filter(code=curr_codes[0]).first() or currency
-                        original_currency = Currency.objects.filter(code=curr_codes[1]).first() or original_currency
-                else:
-                    amount = original_amount
-                    original_amount = 0
-
-
-                # 3. Ищем категорию по справочнику правил
-                expense_category = None
-                income_category = None
-                # Ищем категорию по справочнику, если это расход и есть место
-                if tx_data['type'] == 'expense' and tx_data.get('place'):
-                    expense_category = _find_category_for_place(tx_data['place'], user)
-
-                exchange_rate_value = None
-                if tx_data.get('rate') is not None:
-                    try:
-                        exchange_rate_value = 1 / float(tx_data['rate'])
-                    except (ValueError, TypeError, ZeroDivisionError): # Обработка если rate не число или 0
-                        exchange_rate_value = 1.55
-
-                # 4. Определяем счет-получатель для переводов
-                to_account = None
-                if tx_data['type'] == 'transfer' and tx_data.get('to_account'):
-                    to_account = Account.objects.filter(user = user, account_number__startswith = tx_data['to_account']).first()
-                    income_category = None
-                    expense_category = None
-                    original_currency = Currency.objects.filter(code = 'KZT').first()
-                    original_amount = (-1) * amount
-
-                # Поля для поиска существующей транзакции (согласно unique_together + user)
-                lookup_params = {
-                    'user': user,
-                    'account': transaction_account,
-                    'transaction_type': tx_data['type'],
-                    'date': tx_data['real_date'],
-                    'date_processing': tx_data.get('trans_date', tx_data['real_date']),
-                    'amount': amount, 
-                    'currency': currency,
-                    'original_amount': original_amount,
-                    'original_currency': original_currency,
-                    'comment': tx_data['description'],
-                }
-                # Поля, которые будут установлены, если транзакция создается
-                defaults_params = {
-                    'category': expense_category,
-                    'income_category': income_category,
-                    'exchange_rate': exchange_rate_value,
-                    'place': tx_data['place'],
-                    'to_account': to_account,
-                    'statement_import': bank_statement
-                }
-                
-                # Robustly handle creation to avoid race conditions with get_or_create
-                created = False
-                try:
-                    # Each creation attempt is wrapped in its own atomic block.
-                    # If this fails, only this inner transaction is rolled back,
-                    # not the entire loop.
-                    with db_transaction.atomic():
-                        Transaction.objects.create(**lookup_params, **defaults_params)
-                        created = True
-                except IntegrityError:
-                    # This means the transaction already exists. We can safely ignore this
-                    # and move on to the next one.
-                    pass
-
-                if created:
-                    created_count += 1
-                else:
-                    skipped_count += 1
-                    errors.append(f"Transaction already exists: {tx_data}. Skipping.")
-
-        
         # Обновляем статус импорта
         bank_statement.status = BankExportFiles.Status.COMPLETED
         bank_statement.processed_at = timezone.now()
-        notes = f"Successfully processed. New transactions: {created_count}. Skipped duplicates: {skipped_count}."
+        notes = (f"New transactions: {result.created}. Matched to existing: {result.adopted}. "
+                 f"Skipped duplicates: {result.skipped}.")
         if errors:
             notes += "\n\nErrors during processing:\n" + "\n".join(errors)
         bank_statement.notes = notes
@@ -294,7 +158,7 @@ def start_categorization(user=None):
 @shared_task(bind=True, max_retries=3, default_retry_delay=60)
 def categorize_transactions_batch(self, user_id, transaction_ids):
     user = User.objects.get(id=user_id)
-    expenses = list(waiting(user).filter(id__in=transaction_ids).select_related('currency'))
+    expenses = list(waiting(user).filter(id__in=transaction_ids).select_related('account__currency', 'currency', 'foreign_currency'))
     if not expenses:
         return 'No transactions to categorize in this batch (they might have been processed already).'
 
