@@ -151,36 +151,6 @@ class DateCurrencyExchangeFormTests(TestCase):
         self.assertIn('extra_currency', form.errors)
 
 
-class MarkSortedAdminActionTests(TestCase):
-    def setUp(self):
-        self.account = create_account(create_user(), create_currency('AUD'))
-        self.model_admin = TransactionAdmin(Transaction, admin.site)
-
-    def mark_all(self, *states):
-        rows = [create_transaction(self.account, -n, date(2026, 10, 20)) for n in range(1, len(states) + 1)]
-        for tx, state in zip(rows, states):
-            Transaction.objects.filter(pk=tx.pk).update(legacy_state=state)
-        with mock.patch.object(self.model_admin, 'message_user') as message_user:
-            self.model_admin.mark_sorted(None, Transaction.objects.all())
-        return [Transaction.objects.get(pk=tx.pk).legacy_state for tx in rows], message_user
-
-    def test_only_rows_with_a_right_amount_are_marked(self):
-        states, message_user = self.mark_all(
-            'manual:sign', 'manual:transfer', 'manual:currency', 'manual:zero', None, 'done')
-
-        self.assertEqual(states, ['done', 'done', 'manual:currency', 'manual:zero', None, 'done'])
-        message_user.assert_called_once_with(
-            None,
-            'Отмечено разобранными записей: 2. Пропущено: 2 — их закрывают в форме записи, '
-            'после исправления суммы.',
-        )
-
-    def test_nothing_is_said_about_skipped_rows_when_there_are_none(self):
-        _, message_user = self.mark_all('manual:sign')
-
-        message_user.assert_called_once_with(None, 'Отмечено разобранными записей: 1')
-
-
 class TransactionAdminTests(TestCase):
     def setUp(self):
         self.user = create_user()
@@ -195,7 +165,7 @@ class TransactionAdminTests(TestCase):
     def new_row(self, transaction_type):
         return Transaction(
             user=self.user, account=self.account, transaction_type=transaction_type, amount=-10,
-            currency=None, original_currency=None, date=date(2026, 10, 20), date_processing=date(2026, 10, 20),
+            date=date(2026, 10, 20), date_processing=date(2026, 10, 20),
         )
 
     def test_a_transfer_entered_by_hand_gets_a_transfer(self):
@@ -216,17 +186,10 @@ class TransactionAdminTests(TestCase):
         self.assertIsNone(self.save(self.new_row('expense')).transfer_id)
         self.assertEqual(Transfer.objects.count(), 0)
 
-    def test_a_row_not_migrated_yet_is_left_to_the_migration(self):
-        row = self.new_row('transfer')
-        row.legacy_state = None
-
-        self.assertIsNone(self.save(row).transfer_id)
-
-    def test_the_list_shows_the_currency_of_the_amount_without_a_query_per_row(self):
-        tenge = create_currency('KZT')
+    def test_the_list_shows_the_currency_of_the_account_without_a_query_per_row(self):
+        tenge_account = create_account(self.user, create_currency('KZT'), name='Kaspi')
         create_transaction(self.account, -1, date(2026, 10, 20))
-        unsorted = create_transaction(self.account, -2, date(2026, 10, 20))
-        Transaction.objects.filter(pk=unsorted.pk).update(legacy_state='manual:currency', currency=tenge)
+        create_transaction(tenge_account, -2, date(2026, 10, 20))
 
         rows = Transaction.objects.select_related(*self.model_admin.list_select_related).order_by('amount')
         with self.assertNumQueries(1):
@@ -237,18 +200,15 @@ class TransactionAdminTests(TestCase):
 
 
 class TransactionListPageTests(TestCase):
-    def test_the_currency_cell_is_the_currency_of_the_amount(self):
+    def test_the_currency_cell_is_the_currency_of_the_account(self):
         user = create_user()
         account = create_account(user, create_currency('AUD'))
-        unsorted = create_transaction(account, -2, date(2026, 10, 20))
-        Transaction.objects.filter(pk=unsorted.pk).update(
-            legacy_state='manual:currency', currency=create_currency('KZT'))
+        create_transaction(account, -2, date(2026, 10, 20))
         self.client.force_login(user)
 
         response = self.client.get(reverse('money:transactions'))
 
-        self.assertContains(response, '<td>KZT</td>', html=True)
-        self.assertNotContains(response, '<td>AUD</td>', html=True)
+        self.assertContains(response, '<td>AUD</td>', html=True)
 
 
 class ApplyCategoryRulesCommandTests(TestCase):

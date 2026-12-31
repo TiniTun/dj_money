@@ -74,25 +74,6 @@ class ImportRowsTests(TestCase):
         create_transaction(self.account, -10, DAY - timedelta(days=6))
         self.assertEqual(self.run_import(self.row(-10)).created, 1)
 
-    def test_a_row_left_for_the_owner_is_not_adopted(self):
-        unsorted = create_transaction(self.account, -10, DAY)
-        Transaction.objects.filter(pk=unsorted.pk).update(legacy_state='manual:currency')
-        result = self.run_import(self.row(-10))
-        self.assertEqual((result.created, result.adopted, Transaction.objects.count()), (1, 0, 2))
-
-    def test_nothing_is_imported_before_the_history_is_migrated(self):
-        old = create_transaction(self.account, -10, DAY)
-        Transaction.objects.filter(pk=old.pk).update(legacy_state=None)
-        with self.assertRaisesMessage(ValueError, 'run migrate_ledger first'):
-            self.run_import(self.row(-10))
-        self.assertEqual(Transaction.objects.count(), 1)
-
-    def test_unmigrated_history_of_another_user_does_not_block_the_import(self):
-        stranger = create_account(create_user('other'), self.aud)
-        old = create_transaction(stranger, -10, DAY)
-        Transaction.objects.filter(pk=old.pk).update(legacy_state=None)
-        self.assertEqual(self.run_import(self.row(-10)).created, 1)
-
     def test_row_without_date_or_amount_goes_to_errors(self):
         result = self.run_import(self.row(-10, on=None), self.row(None), self.row(-12))
         self.assertEqual((result.created, result.skipped, len(result.errors)), (1, 2, 2))

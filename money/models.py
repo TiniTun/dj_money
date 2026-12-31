@@ -85,7 +85,6 @@ class Account(models.Model):
     bank_card = models.ForeignKey(BankCard, null=True, blank=True, on_delete=models.SET_NULL)
     default = models.BooleanField(default=False)
     account_number = models.CharField(max_length=255, default='')
-    balance = models.DecimalField(max_digits=10, decimal_places=2)
     institution = models.ForeignKey(
         Institution, verbose_name='организация', on_delete=models.SET_NULL, null=True, blank=True,
     )
@@ -156,16 +155,11 @@ class Transaction(models.Model):
     income_category = models.ForeignKey(IncomeCategory, on_delete=models.SET_NULL, null=True, blank=True)
     transaction_type = models.CharField(max_length=10, choices=TRANSACTION_TYPE)
     amount = models.DecimalField(max_digits=14, decimal_places=2)
-    currency = models.ForeignKey(Currency, default=1, on_delete=models.SET_NULL, null=True, blank=True)
-    original_amount = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
-    original_currency = models.ForeignKey(Currency, default=1, on_delete=models.SET_NULL, related_name='%(class)s_original_currency', null=True, blank=True)
-    exchange_rate = models.DecimalField(max_digits=10, decimal_places=4, null=True, blank=True)
     date = models.DateField()
     date_processing = models.DateField(default=None)
     comment = models.TextField(blank=True)
     place = models.TextField(blank=True, null=True)
     account = models.ForeignKey(Account, on_delete=models.PROTECT, default=1)
-    to_account = models.ForeignKey(Account, on_delete=models.CASCADE, related_name='%(class)s_to_account', null=True, blank=True)
     statement_import = models.ForeignKey(BankExportFiles, on_delete=models.SET_NULL, null=True, blank=True, related_name='transactions')
     # The amount in the currency of the purchase, when it differs from the account currency
     foreign_amount = models.DecimalField('сумма в иностранной валюте', max_digits=14, decimal_places=2, null=True, blank=True)
@@ -177,9 +171,6 @@ class Transaction(models.Model):
     )
     # Identifies a statement line within its account; NULL means no key and never collides
     dedup_key = models.CharField('ключ дедупликации', max_length=64, null=True, blank=True)
-    # NULL: not migrated to the ledger yet; otherwise 'done', 'manual:currency', 'manual:sign',
-    # 'manual:zero' or 'manual:transfer'
-    legacy_state = models.CharField('состояние переноса', max_length=20, null=True, blank=True, default='done')
 
     class Meta:
         ordering = ['-date']
@@ -197,20 +188,11 @@ class Transaction(models.Model):
         return f"{self.user} - {self.transaction_type} - {self.amount}"
 
     @property
-    def amount_currency(self) -> Currency:
-        """The currency `amount` is in."""
-        # Temporary: a row without a sum in the account currency, or not migrated yet, keeps the old one.
-        # Goes away with the old columns once the history is migrated and sorted.
-        if self.legacy_state in (None, 'manual:currency') and self.currency_id:
-            return self.currency
-        return self.account.currency
-
-    @property
     def shown(self) -> tuple[Decimal, Currency]:
         """What the owner saw when paying: the merchant amount if there is one, else `amount`."""
         if self.foreign_currency_id:
             return self.foreign_amount, self.foreign_currency
-        return self.amount, self.amount_currency
+        return self.amount, self.account.currency
 
 class TransactionCashback(models.Model):
     transaction = models.ForeignKey(Transaction, on_delete=models.CASCADE)

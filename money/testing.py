@@ -14,7 +14,7 @@ def create_currency(code):
 
 def create_account(user, currency, name='Card'):
     return Account.objects.create(
-        user=user, name=name, currency=currency, balance=0,
+        user=user, name=name, currency=currency,
         account_type=AccountType.objects.get_or_create(name='card')[0],
     )
 
@@ -25,9 +25,8 @@ def create_category(user, name, parent=None, is_spending=True):
 
 def create_transaction(account, amount, on, *, transaction_type='expense', category=None, place='',
                        foreign_amount=None, foreign_currency=None):
-    # The old columns stay empty: without None their model default would point at currency 1
     return Transaction.objects.create(
         user=account.user, account=account, transaction_type=transaction_type, amount=amount,
-        foreign_amount=foreign_amount, foreign_currency=foreign_currency, currency=None, original_currency=None,
+        foreign_amount=foreign_amount, foreign_currency=foreign_currency,
         date=on, date_processing=on, category=category, place=place,
     )

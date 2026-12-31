@@ -596,7 +596,7 @@ def test_category_rule_applies_to_expenses_only(self):
 - [ ] **Step 3:** удалить модуль переноса, команду и их тесты.
 - [ ] **Step 4:** `grep -rnE "original_amount|original_currency|to_account|legacy_state|\.balance\b" money --include=*.py | grep -v migrations` находит только `to_account` во входном формате парсеров и в `money/importing.py`.
 - [ ] **Step 5:** `python manage.py makemigrations --check --dry-run && python manage.py test` проходит.
-- [ ] **Step 6:** коммит `Drop the old amount and currency fields`. Выкат: `deploy/pi/backup.sh`, обновление, `migrate`.
+- [ ] **Step 6:** коммит `Drop the old amount and currency fields`. Выкат, не командой из README: пометить текущий образ отдельной меткой; обновить код и удалить на Pi файлы, удалённые в репозитории (`git archive | tar -x` их не убирает: `money/ledger_migration.py`, `money/management/commands/migrate_ledger.py`); собрать образ; остановить `web`, `celery_worker`, `celery_beat`; `deploy/pi/backup.sh` и копия дампа под отдельным именем (после `0036` это единственная запись старых валют и сумм, хранить постоянно); `run --rm -T web python manage.py migrate --noinput`; `up -d`, `restart caddy`. Откат: дамп и образ с меткой, миграция назад не откатывается.
 
 ---
 
