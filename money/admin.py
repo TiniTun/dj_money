@@ -20,6 +20,7 @@ from .models import TransactionCategoryLog
 from .models import CategorySuggestion
 from .models import Institution
 from .models import Transfer
+from .transfers import mark
 
 admin.site.register(Currency)
 admin.site.register(BankCard)
@@ -114,19 +115,38 @@ class ExpenseCategoryInLine(admin.TabularInline):
     model = ExpenseCategory
 
 class TransactionAdmin(admin.ModelAdmin):
-    list_display = ('date', 'date_processing', 'transaction_type', 'category', 'income_category', 'amount', 'account', 'foreign_amount', 'foreign_currency', 'transfer', 'legacy_state', 'place', 'comment')
+    list_display = ('date', 'date_processing', 'transaction_type', 'category', 'income_category', 'amount', 'amount_currency_code', 'account', 'foreign_amount', 'foreign_currency', 'transfer', 'legacy_state', 'place', 'comment')
     list_filter = ('date', 'transaction_type', 'category', 'income_category', 'account', 'legacy_state')
+    list_select_related = (
+        'category', 'income_category', 'account__currency', 'currency', 'foreign_currency', 'transfer',
+    )
     # The columns of the old scheme are kept until they are dropped, only to look at
     readonly_fields = ('currency', 'original_amount', 'original_currency', 'exchange_rate', 'to_account')
     raw_id_fields = ('transfer',)
     actions = ['mark_sorted']
     form = TransactionAdminForm
 
+    @admin.display(description='Валюта')
+    def amount_currency_code(self, obj):
+        return obj.amount_currency.code
+
+    def save_model(self, request, obj, form, change):
+        super().save_model(request, obj, form, change)
+        # A transfer entered by hand is in transit; a row the migration has not reached gets its
+        # Transfer there, together with the other leg
+        if obj.transaction_type == 'transfer' and not obj.transfer_id and obj.legacy_state is not None:
+            mark(obj)
+
     @admin.action(description='Разобрано вручную')
     def mark_sorted(self, request, queryset):
-        # A row the migration has not reached (NULL) would be skipped by it forever if marked as done
-        changed = queryset.filter(legacy_state__startswith='manual').update(legacy_state='done')
-        self.message_user(request, f'Отмечено разобранными записей: {changed}')
+        # Only rows whose amount is already right: in 'manual:currency' and 'manual:zero' it is yet to be
+        # corrected. A row the migration has not reached (NULL) would be skipped by it forever if marked
+        changed = queryset.filter(legacy_state__in=('manual:sign', 'manual:transfer')).update(legacy_state='done')
+        skipped = queryset.filter(legacy_state__in=('manual:currency', 'manual:zero')).count()
+        message = f'Отмечено разобранными записей: {changed}'
+        if skipped:
+            message += f'. Пропущено: {skipped} — их закрывают в форме записи, после исправления суммы.'
+        self.message_user(request, message)
 
 class IncomeCategoryAdmin(admin.ModelAdmin):
     list_display = ('name', 'parent_category', 'user',)
