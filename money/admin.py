@@ -118,7 +118,7 @@ class TransactionAdmin(admin.ModelAdmin):
     list_display = ('date', 'date_processing', 'transaction_type', 'category', 'income_category', 'amount', 'amount_currency_code', 'account', 'foreign_amount', 'foreign_currency', 'transfer', 'legacy_state', 'place', 'comment')
     list_filter = ('date', 'transaction_type', 'category', 'income_category', 'account', 'legacy_state')
     list_select_related = (
-        'category', 'income_category', 'account__currency', 'currency', 'foreign_currency', 'transfer',
+        'user', 'category', 'income_category', 'account__currency', 'currency', 'foreign_currency', 'transfer',
     )
     # The columns of the old scheme are kept until they are dropped, only to look at
     readonly_fields = ('currency', 'original_amount', 'original_currency', 'exchange_rate', 'to_account')
