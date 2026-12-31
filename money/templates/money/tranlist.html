@@ -16,7 +16,7 @@
         <tr>
             <td>{{ row.date }}</td>
             <td>{{ row.amount }}</td>
-            <td>{{ row.amount_currency.code }}</td>
+            <td>{{ row.account.currency.code }}</td>
             <td>{{ row.foreign_amount|default_if_none:"" }}</td>
             <td>{{ row.foreign_currency.code }}</td>
             <td>{{ row.category }}</td>

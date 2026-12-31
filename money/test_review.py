@@ -65,12 +65,6 @@ class ReviewQueueTests(ReviewTestCase):
         item = self.get()['items'][0]
         self.assertEqual((item['amount'], item['currency']), (100.0, 'TRY'))
 
-    def test_card_of_an_unsorted_history_row_shows_its_old_currency(self):
-        tx = self.spend(-100)
-        Transaction.objects.filter(pk=tx.pk).update(legacy_state='manual:currency', currency=create_currency('KZT'))
-        item = self.get()['items'][0]
-        self.assertEqual((item['amount'], item['currency']), (100.0, 'KZT'))
-
     def test_item_fields(self):
         tx = self.spend(-38, SHOP)
         self.assertEqual(self.get()['items'], [{

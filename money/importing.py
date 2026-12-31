@@ -25,9 +25,6 @@ class ImportResult:
 def import_rows(statement: BankExportFiles, header: dict, rows: list[dict]) -> ImportResult:
     """Loads the rows; a line that is already in the database is left alone."""
     user = statement.user
-    # Unmigrated rows have no dedup keys, so every line already loaded would be added again
-    if Transaction.objects.filter(user=user, legacy_state__isnull=True).exists():
-        raise ValueError('History is not migrated yet: run migrate_ledger first')
     header_account = None
     if header.get('account_number') and header['account_number'] != 'FROM_CSV':
         header_account = Account.objects.filter(
@@ -105,9 +102,8 @@ def _decimal(value) -> Decimal | None:
 
 def _adopt(statement, account, amount, date_processing, key) -> bool:
     """Gives the key to a row entered by hand, when exactly one fits the line."""
-    # Rows not yet sorted by the owner are excluded: their amount may be in another currency
     candidates = list(Transaction.objects.filter(
-        account=account, dedup_key__isnull=True, legacy_state='done', amount=amount,
+        account=account, dedup_key__isnull=True, amount=amount,
         date_processing__range=(date_processing - ADOPT_WINDOW, date_processing + ADOPT_WINDOW),
     )[:2])
     if len(candidates) != 1:
@@ -130,8 +126,6 @@ def _create(statement, account, row, amount, on, date_processing, description, k
         foreign_amount=foreign_amount, foreign_currency=foreign_currency,
         date=on, date_processing=date_processing, comment=description, place=row.get('place'),
         category=category, statement_import=statement, dedup_key=key,
-        # The old columns stay empty: without None their model default would point at currency 1
-        currency=None, original_currency=None,
     )
     if row['type'] == 'transfer':
         direction = 'на счёт' if amount < 0 else 'со счёта'
