@@ -10,7 +10,7 @@ from .dashboard.spending import Total, recent, spending_transactions, total_for,
 from .dashboard.status import (
     RatesStatus, account_freshness, failed_imports, freshness_level, rates_status, stuck_pending_count,
 )
-from .models import BankExportFiles, BankSource, ExchangeRate, ExpenseCategory, Transaction
+from .models import BankExportFiles, BankSource, ExchangeRate, ExpenseCategory
 from .testing import create_account, create_category, create_currency, create_transaction, create_user
 
 

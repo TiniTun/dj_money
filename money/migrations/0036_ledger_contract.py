@@ -9,7 +9,7 @@ def check_history_is_migrated(apps, schema_editor):
     transaction_model = apps.get_model('money', 'Transaction')
     rows = transaction_model.objects.using(schema_editor.connection.alias)
     if rows.filter(Q(legacy_state__isnull=True) | ~Q(legacy_state='done')).exists():
-        raise RuntimeError('Run migrate_ledger --check first')
+        raise RuntimeError('Run migrate_ledger --check first (the command is in commit 11ca650)')
 
 
 class Migration(migrations.Migration):
